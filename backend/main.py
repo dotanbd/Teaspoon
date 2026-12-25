@@ -13,7 +13,7 @@ from botocore.exceptions import ClientError
 import time
 from datetime import datetime, timedelta
 from typing import List, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from fastapi import FastAPI, Depends, HTTPException, Request, Response, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
@@ -266,31 +266,136 @@ def file_stream(response):
             yield chunk
 
 
+
+# --- Moodle ICS fetch diagnostics ---
+# The Moodle export URL carries an authtoken, so never log the query string.
+class MoodleFetchError(Exception):
+    """Moodle could not be fetched, or returned something that is not an ICS feed."""
+
+    def __init__(self, kind, detail, status_code=None):
+        super().__init__(detail)
+        self.kind = kind
+        self.detail = detail
+        self.status_code = status_code
+
+
+class MoodleParseError(Exception):
+    """Moodle returned an ICS-looking body that icalendar could not parse."""
+
+
+def _moodle_url_label(ics_url: str) -> str:
+    """scheme://host/path only -- the query string holds the authtoken."""
+    parsed = urlparse(ics_url)
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+
+
+def _classify_moodle_body(content: bytes) -> str:
+    head = content[:512].decode("utf-8", errors="ignore").strip().lower()
+    if not head:
+        return "empty"
+    if head.startswith("begin:vcalendar"):
+        return "ical"
+    if "invalid authentication" in head:
+        return "invalid_auth"
+    if head.startswith("<!doctype") or head.startswith("<html") or "<html" in head:
+        return "html"
+    return "other"
+
+
+def fetch_moodle_ics(ics_url: str) -> bytes:
+    """Fetch a Moodle calendar export, logging enough to tell apart the
+    failure modes that used to collapse into one generic 500:
+    WAF/IP block (403 or HTML block page), timeout/connection failure
+    (network path from this host), and a stale authtoken
+    (200 + 'Invalid authentication')."""
+    label = _moodle_url_label(ics_url)
+    started = time.monotonic()
+    try:
+        response = requests.get(
+            ics_url,
+            timeout=(5, 20),
+            headers={
+                "User-Agent": "Teaspoon/1.0 (Moodle calendar sync)",
+                "Accept": "text/calendar, text/plain;q=0.9, */*;q=0.5",
+            },
+        )
+    except requests.Timeout as e:
+        print(f"MOODLE FETCH timeout url={label} error={type(e).__name__}: {e}")
+        raise MoodleFetchError("timeout", f"Moodle did not respond in time ({label})") from e
+    except requests.ConnectionError as e:
+        print(f"MOODLE FETCH connection_error url={label} error={type(e).__name__}: {e}")
+        raise MoodleFetchError("connection_error", f"Could not connect to Moodle ({label})") from e
+    except requests.RequestException as e:
+        print(f"MOODLE FETCH request_error url={label} error={type(e).__name__}: {e}")
+        raise MoodleFetchError("request_error", f"Moodle request failed ({label}): {e}") from e
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    body_kind = _classify_moodle_body(response.content)
+    print(
+        f"MOODLE FETCH url={label} status={response.status_code} "
+        f"content_type={response.headers.get('Content-Type', '-')!r} "
+        f"server={response.headers.get('Server', '-')!r} "
+        f"bytes={len(response.content)} body={body_kind} elapsed_ms={elapsed_ms} "
+        f"final_url={_moodle_url_label(response.url)}"
+    )
+
+    if response.status_code != 200:
+        raise MoodleFetchError(
+            "http_status",
+            f"Moodle returned HTTP {response.status_code} (body={body_kind}); "
+            "a 403 here usually means the request was blocked before reaching Moodle",
+            status_code=response.status_code,
+        )
+    if body_kind == "invalid_auth":
+        raise MoodleFetchError(
+            "invalid_auth",
+            "Moodle rejected the calendar link's authtoken; generate a fresh export URL in Moodle",
+            status_code=response.status_code,
+        )
+    if body_kind != "ical":
+        raise MoodleFetchError(
+            "unexpected_body",
+            f"Moodle returned HTTP 200 but the body is {body_kind}, not an ICS feed "
+            "(an HTML body usually means a block/login page, not Moodle itself)",
+            status_code=response.status_code,
+        )
+    return response.content
+
 # Moodle import helper functions
 def process_moodle_link(ics_url: str, user_id: int, db: Session):
     """Core logic to fetch, parse, and upsert Moodle assignments."""
     active_semester_code = get_active_semester_code(db)
-    
-    # Extract the last two digits of the year (e.g., "2027_WINTER" -> "2027" -> "27")
-    semester_year = active_semester_code.split('_')[0]
-    year_suffix = int(semester_year[-2:] if len(semester_year) == 4 else "27") - 1  # Default to 27 if parsing fails
-    
-    # Validate the Moodle URL prefix
-    if year_suffix:
-        expected_prefix = f"https://moodle{year_suffix}"
-        if not ics_url.startswith(expected_prefix):
-            # Remove the link from the database
-            # Note: Update 'DBUser' and 'moodle_url' to match your actual SQLAlchemy models
-            user = db.query(DBUser).filter(DBUser.id == user_id).first()
-            if user:
-                user.moodle_ics_url = ""
-                db.commit()
-            print(f"DEBUG: Invalid Moodle link removed. Expected {expected_prefix}, got {ics_url}")
-            return 0
 
-    response = requests.get(ics_url, timeout=15)
-    response.raise_for_status()
-    cal = Calendar.from_ical(response.content)
+    # Only fetch Technion Moodle calendar exports. A host/year mismatch is
+    # logged, not punished: the old code silently deleted the user's saved
+    # link and reported success with 0 synced, which looked exactly like a
+    # fetch failure from the outside.
+    parsed_url = urlparse(ics_url)
+    if parsed_url.scheme != "https" or not re.fullmatch(
+        r"moodle\d+\.technion\.ac\.il", parsed_url.netloc
+    ):
+        print(f"MOODLE FETCH invalid_url url={_moodle_url_label(ics_url)}")
+        raise MoodleFetchError(
+            "invalid_url",
+            "Expected a https://moodleNN.technion.ac.il calendar export URL",
+        )
+    if active_semester_code:
+        semester_year = active_semester_code.split('_')[0]
+        if len(semester_year) == 4 and semester_year.isdigit():
+            expected_host = f"moodle{int(semester_year[-2:]) - 1}.technion.ac.il"
+            if parsed_url.netloc != expected_host:
+                print(
+                    f"MOODLE FETCH host_mismatch expected={expected_host} "
+                    f"got={parsed_url.netloc} active_semester={active_semester_code} "
+                    "(fetching anyway)"
+                )
+
+    ics_content = fetch_moodle_ics(ics_url)
+    try:
+        cal = Calendar.from_ical(ics_content)
+    except Exception as e:
+        print(f"MOODLE PARSE error url={_moodle_url_label(ics_url)} error={type(e).__name__}: {e}")
+        raise MoodleParseError(f"Could not parse Moodle calendar: {e}") from e
     sync_count = 0
     
     hidden_records = db.query(DBHiddenMoodleUID.moodle_uid).all()
@@ -471,6 +576,8 @@ def run_nightly_moodle_sync():
             try:
                 process_moodle_link(url, uid, db)
             except Exception as e:
+                kind = getattr(e, "kind", type(e).__name__)
+                print(f"Nightly Moodle Sync failed user_id={uid} kind={kind}: {e}")
                 db.rollback()
             time.sleep(5)  # Polite delay for Moodle servers
 
@@ -1045,8 +1152,19 @@ def sync_moodle_calendar_api(req: MoodleSyncRequest, db: Session = Depends(get_d
     try:
         count = process_moodle_link(req.ics_url, current_user['id'], db)
         return {"status": "success", "synced_count": count}
+    except MoodleFetchError as e:
+        print(f"Manual Sync fetch error kind={e.kind}: {e.detail}")
+        db.rollback()
+        raise HTTPException(
+            status_code=400 if e.kind == "invalid_url" else 502,
+            detail=f"Moodle fetch failed ({e.kind}): {e.detail}",
+        )
+    except MoodleParseError as e:
+        print(f"Manual Sync parse error: {e}")
+        db.rollback()
+        raise HTTPException(status_code=502, detail=str(e))
     except Exception as e:
-        print(f"Manual Sync Error: {e}")
+        print(f"Manual Sync Error: {type(e).__name__}: {e}")
         db.rollback()
         raise HTTPException(status_code=500, detail="Failed to parse Moodle calendar")
 
