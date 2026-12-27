@@ -302,6 +302,56 @@ def _classify_moodle_body(content: bytes) -> str:
     return "other"
 
 
+
+# --- Moodle link storage encryption ---
+# The export URL contains an authtoken (a bearer credential for the user's
+# calendar), so it is encrypted at rest with Fernet. The key lives only in
+# the MOODLE_LINK_ENCRYPTION_KEY env var, never in the DB or repo:
+#   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+# Legacy plaintext rows still decrypt (returned as-is) and are re-encrypted
+# on next save / nightly sync.
+_MOODLE_LINK_PREFIX = "enc:v1:"
+
+
+def _moodle_link_fernet():
+    key = os.getenv("MOODLE_LINK_ENCRYPTION_KEY")
+    if not key:
+        return None
+    from cryptography.fernet import Fernet
+    return Fernet(key.encode())
+
+
+def encrypt_moodle_link(ics_url: str) -> str:
+    fernet = _moodle_link_fernet()
+    if fernet is None:
+        raise RuntimeError(
+            "MOODLE_LINK_ENCRYPTION_KEY is not configured; refusing to store "
+            "a Moodle calendar link (authtoken) in plaintext"
+        )
+    return _MOODLE_LINK_PREFIX + fernet.encrypt(ics_url.encode()).decode()
+
+
+def decrypt_moodle_link(stored):
+    if not stored:
+        return stored
+    if not stored.startswith(_MOODLE_LINK_PREFIX):
+        return stored  # legacy plaintext row
+    fernet = _moodle_link_fernet()
+    if fernet is None:
+        raise RuntimeError("MOODLE_LINK_ENCRYPTION_KEY is not configured; cannot decrypt stored Moodle link")
+    return fernet.decrypt(stored[len(_MOODLE_LINK_PREFIX):].encode()).decode()
+
+
+def mask_moodle_link(stored):
+    """What the frontend may see: that a link exists, never the token."""
+    if not stored:
+        return None
+    try:
+        return _moodle_url_label(decrypt_moodle_link(stored)) + "?…"
+    except Exception:
+        return "saved link (unreadable)"
+
+
 def fetch_moodle_ics(ics_url: str) -> bytes:
     """Fetch a Moodle calendar export, logging enough to tell apart the
     failure modes that used to collapse into one generic 500:
@@ -555,9 +605,19 @@ def run_nightly_moodle_sync():
         all_uncovered_courses = set()
 
         for u in users_with_links:
+            if not u.moodle_ics_url:
+                continue
+            try:
+                plain_url = decrypt_moodle_link(u.moodle_ics_url)
+            except Exception as e:
+                print(f"Nightly Moodle Sync: cannot decrypt link for user_id={u.id}: {e}")
+                continue
+            if not u.moodle_ics_url.startswith(_MOODLE_LINK_PREFIX) and _moodle_link_fernet() is not None:
+                u.moodle_ics_url = encrypt_moodle_link(plain_url)  # migrate legacy plaintext
+                db.commit()
             user_courses = set(json.loads(u.courses)) if u.courses else set()
             if user_courses:
-                user_coverage[u.id] = {"url": u.moodle_ics_url, "courses": user_courses}
+                user_coverage[u.id] = {"url": plain_url, "courses": user_courses}
                 all_uncovered_courses.update(user_courses)
 
         selected_links = []
@@ -678,7 +738,8 @@ def get_me(current_user: dict = Depends(get_current_user), db: Session = Depends
         "role": user.role,
         "totalLikesReceived": total_attach_likes + total_summary_likes + vault_likes,
         "last_seen_version": user.last_seen_version or 0,
-        "moodle_ics_url": user.moodle_ics_url,
+        "moodle_ics_url": mask_moodle_link(user.moodle_ics_url),
+        "has_moodle_link": bool(user.moodle_ics_url),
         "total_credits": getattr(user, 'total_credits', 0.0),
         "weighted_sum": getattr(user, 'weighted_sum', 0.0),
         "previous_total_credits": getattr(user, 'previous_total_credits', 0.0),
@@ -1149,11 +1210,19 @@ def sync_moodle_calendar_api(req: MoodleSyncRequest, db: Session = Depends(get_d
     if not req.ics_url.startswith("http") or "moodle" not in req.ics_url.lower():
         raise HTTPException(status_code=400, detail="Invalid Moodle Calendar URL")
 
-    # Save the link to the user for the nightly background job
+    # Save the link (encrypted) for the nightly background job
     db_user = db.query(DBUser).filter(DBUser.id == current_user['id']).first()
-    if db_user and db_user.moodle_ics_url != req.ics_url:
-        db_user.moodle_ics_url = req.ics_url
-        db.commit()
+    if db_user:
+        try:
+            already_saved = decrypt_moodle_link(db_user.moodle_ics_url) == req.ics_url
+        except Exception:
+            already_saved = False
+        if not already_saved:
+            try:
+                db_user.moodle_ics_url = encrypt_moodle_link(req.ics_url)
+            except RuntimeError as e:
+                raise HTTPException(status_code=500, detail=str(e))
+            db.commit()
 
     try:
         count = process_moodle_link(req.ics_url, current_user['id'], db)
@@ -1173,6 +1242,16 @@ def sync_moodle_calendar_api(req: MoodleSyncRequest, db: Session = Depends(get_d
         print(f"Manual Sync Error: {type(e).__name__}: {e}")
         db.rollback()
         raise HTTPException(status_code=500, detail="Failed to parse Moodle calendar")
+
+
+@app.delete("/api/v2/sync/moodle/link")
+def delete_moodle_link(db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
+    """Forget the user's stored Moodle calendar link (authtoken)."""
+    db_user = db.query(DBUser).filter(DBUser.id == current_user['id']).first()
+    if db_user:
+        db_user.moodle_ics_url = None
+        db.commit()
+    return {"status": "success"}
 
 
 @app.post("/api/v2/sync/moodle/upload")

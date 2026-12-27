@@ -48,7 +48,7 @@ interface Semester {
   position: number;
   is_active: boolean;
 }
-interface UserProfile { id: number; email: string; name: string; picture: string; role: string; moodle_ics_url?: string; totalLikesReceived?: number; total_credits?: number; weighted_sum?: number; previous_total_credits?: number; previous_weighted_sum?: number; binary_credits?: number; previous_binary_credits?: number; last_seen_version?: number; }
+interface UserProfile { id: number; email: string; name: string; picture: string; role: string; moodle_ics_url?: string; has_moodle_link?: boolean; totalLikesReceived?: number; total_credits?: number; weighted_sum?: number; previous_total_credits?: number; previous_weighted_sum?: number; binary_credits?: number; previous_binary_credits?: number; last_seen_version?: number; }
 interface CourseSyllabus { name: string; hw_weight: number; hw_keep: number; hw_magen: boolean; ww_weight: number; ww_keep: number; ww_magen: boolean; lab_report_weight: number; lab_report_keep: number; lab_report_magen: boolean; exam_weight: number; exam_magen: boolean; }
 interface AssignmentFormData { title: string; course_code: string; courseName: string; type: string; deadline: string; time: string; recommended_date: string; recommended_time: string; }
 interface GradeSummary { earned: string; possible: string; isMagen: boolean; magenStatus: string; unconfigured: boolean; }
@@ -218,8 +218,8 @@ export default function App() {
   const [moodleSyncResult, setMoodleSyncResult] = useState<{ success?: boolean, message?: string } | null>(null);
 
   useEffect(() => {
-    if (userProfile?.moodle_ics_url && showMoodleModal) {
-      setMoodleUrl(userProfile.moodle_ics_url);
+    if (showMoodleModal) {
+      setMoodleUrl('');  // saved link is masked server-side; never prefill the token
     }
   }, [userProfile, showMoodleModal]);
 
@@ -246,7 +246,7 @@ export default function App() {
       setMoodleSyncResult({ success: true, message: `הסנכרון הושלם! ${data.synced_count} מטלות עודכנו בהצלחה.` });
 
       // Update local state and refresh the board
-      setUserProfile(prev => prev ? { ...prev, moodle_ics_url: moodleUrl.trim() } : prev);
+      setUserProfile(prev => prev ? { ...prev, has_moodle_link: true } : prev);
       fetchAllData();
     } catch (error) {
       const detail = error instanceof Error && error.message !== 'Sync failed' ? ` (${error.message})` : '';
@@ -256,6 +256,21 @@ export default function App() {
     }
   };
 
+
+
+  const handleMoodleLinkDelete = async () => {
+    try {
+      const res = await fetch(`${API_BASE_URL}/sync/moodle/link`, {
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (!res.ok) throw new Error('Delete failed');
+      setUserProfile(prev => prev ? { ...prev, has_moodle_link: false, moodle_ics_url: undefined } : prev);
+      setMoodleSyncResult({ success: true, message: 'הקישור השמור נמחק.' });
+    } catch (error) {
+      setMoodleSyncResult({ success: false, message: 'מחיקת הקישור נכשלה.' });
+    }
+  };
 
   const handleMoodleUpload = async (file: File) => {
     setIsSyncingMoodle(true);
@@ -2293,6 +2308,16 @@ export default function App() {
                     יש להעתיק קישור של השנה הנוכחית - חייב להתחיל ב - https://moodle26
                   </p>
                 )}
+
+                {userProfile?.has_moodle_link && (
+                  <div className="flex items-center justify-between gap-3 text-xs bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 rounded-lg px-3 py-2 font-bold">
+                    <span>קישור שמור ומוצפן במערכת. הדבקת קישור חדש תחליף אותו.</span>
+                    <button onClick={handleMoodleLinkDelete} className="shrink-0 text-red-600 dark:text-red-400 hover:underline">מחיקת הקישור</button>
+                  </div>
+                )}
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  הקישור הוא מפתח ללוח־השנה שלכם במודל: הוא נשמר מוצפן, אפשר למחוק אותו בכל עת, ושינוי סיסמת המודל מבטל אותו. מי שמעדיף לא לשתף קישור יכול להעלות קובץ .ics במקום.
+                </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                   <span className="font-bold">איך משיגים את הקישור?</span> היכנסו למודל &gt; לחצו על 'צפיה בלוח אירועים...' בסרגל הצד &gt; מצאו בתחתית הדף את הקישור 'ניהול לוחות־שנה (חיצוניים)' &gt; ייצוא לוח שנה &gt; סמנו 'כל האירועים' ו־'60 הימים...' &gt; "קבלת כתובת URL" והעתיקו לכאן.
                 </p>
