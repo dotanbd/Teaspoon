@@ -563,7 +563,8 @@ export default function App() {
         const fetchRes = await fetch(`${API_BASE_URL}/summaries/${selectedSummaryCourse}`, { headers: { 'Authorization': `Bearer ${token}` } });
         if (fetchRes.ok) setSummaries(await fetchRes.json());
       } else {
-        alert("שגיאה בשמירת הסיכום");
+        const data = await res.json().catch(() => ({}));
+        alert(data.detail ? `ההעלאה נדחתה: ${data.detail}` : "שגיאה בשמירת הסיכום");
       }
     } catch {
       alert("שגיאת תקשורת");
@@ -1175,7 +1176,9 @@ export default function App() {
     const file = e.target.files[0]; const inputElement = e.target; setUploadingId(assignmentId);
     const fd = new FormData(); fd.append('file', file); fd.append('category', category);
     try {
-      await fetch(`${API_BASE_URL}/assignments/${assignmentId}/attachments`, { method: 'POST', headers: { 'Authorization': `Bearer ${token}` }, body: fd }); await fetchAllData();
+      const res = await fetch(`${API_BASE_URL}/assignments/${assignmentId}/attachments`, { method: 'POST', headers: { 'Authorization': `Bearer ${token}` }, body: fd });
+      if (!res.ok) { const data = await res.json().catch(() => ({})); alert(data.detail ? `ההעלאה נדחתה: ${data.detail}` : "שגיאה בהעלאה."); }
+      await fetchAllData();
     } catch { alert("שגיאה בהעלאה."); } finally { setUploadingId(null); inputElement.value = ''; }
   };
 
