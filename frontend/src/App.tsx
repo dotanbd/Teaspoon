@@ -240,16 +240,17 @@ export default function App() {
         body: JSON.stringify({ ics_url: moodleUrl.trim() })
       });
 
-      if (!res.ok) throw new Error('Sync failed');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Sync failed');
 
-      const data = await res.json();
       setMoodleSyncResult({ success: true, message: `הסנכרון הושלם! ${data.synced_count} מטלות עודכנו בהצלחה.` });
 
       // Update local state and refresh the board
       setUserProfile(prev => prev ? { ...prev, moodle_ics_url: moodleUrl.trim() } : prev);
       fetchAllData();
     } catch (error) {
-      setMoodleSyncResult({ success: false, message: 'אירעה שגיאה בסינכרון. בדוק את הקישור ונסה שוב.' });
+      const detail = error instanceof Error && error.message !== 'Sync failed' ? ` (${error.message})` : '';
+      setMoodleSyncResult({ success: false, message: `אירעה שגיאה בסינכרון. בדוק את הקישור ונסה שוב.${detail}` });
     } finally {
       setIsSyncingMoodle(false);
     }
