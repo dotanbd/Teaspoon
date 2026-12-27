@@ -391,10 +391,16 @@ def process_moodle_link(ics_url: str, user_id: int, db: Session):
                 )
 
     ics_content = fetch_moodle_ics(ics_url)
+    return process_moodle_ics(ics_content, user_id, db, source=_moodle_url_label(ics_url))
+
+
+def process_moodle_ics(ics_content: bytes, user_id: int, db: Session, source: str = "upload"):
+    """Parse an ICS feed (fetched or uploaded) and upsert its assignments."""
+    active_semester_code = get_active_semester_code(db)
     try:
         cal = Calendar.from_ical(ics_content)
     except Exception as e:
-        print(f"MOODLE PARSE error url={_moodle_url_label(ics_url)} error={type(e).__name__}: {e}")
+        print(f"MOODLE PARSE error source={source} error={type(e).__name__}: {e}")
         raise MoodleParseError(f"Could not parse Moodle calendar: {e}") from e
     sync_count = 0
     
@@ -1165,6 +1171,35 @@ def sync_moodle_calendar_api(req: MoodleSyncRequest, db: Session = Depends(get_d
         raise HTTPException(status_code=502, detail=str(e))
     except Exception as e:
         print(f"Manual Sync Error: {type(e).__name__}: {e}")
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Failed to parse Moodle calendar")
+
+
+@app.post("/api/v2/sync/moodle/upload")
+async def sync_moodle_calendar_upload(file: UploadFile = File(...), db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
+    """Fallback for when Moodle cannot be fetched server-side (e.g. the
+    Technion firewall drops traffic from the hosting VM): the user downloads
+    the .ics export from Moodle and uploads it here. Same parser as the
+    link sync, and the authtoken never leaves the user's machine."""
+    content = await file.read(5 * 1024 * 1024 + 1)
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="ICS file is larger than 5 MB")
+    body_kind = _classify_moodle_body(content)
+    if body_kind != "ical":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Uploaded file is not an ICS calendar (detected: {body_kind}); "
+                   "export it from Moodle via Calendar > Export calendar > Export",
+        )
+    try:
+        count = process_moodle_ics(content, current_user['id'], db, source="upload")
+        return {"status": "success", "synced_count": count}
+    except MoodleParseError as e:
+        print(f"Manual Sync upload parse error: {e}")
+        db.rollback()
+        raise HTTPException(status_code=502, detail=str(e))
+    except Exception as e:
+        print(f"Manual Sync upload error: {type(e).__name__}: {e}")
         db.rollback()
         raise HTTPException(status_code=500, detail="Failed to parse Moodle calendar")
 
