@@ -1142,9 +1142,17 @@ export default function App() {
     }
   };
 
-  const handleCalendarSync = () => {
+  const handleCalendarSync = async () => {
     let calendarUrl = '';
-    if (token) { calendarUrl = `${API_BASE_URL}/calendar/feed?token=${token}`; }
+    if (token) {
+      // Scoped feed-only token, never the full auth JWT (calendar apps store this URL)
+      try {
+        const res = await fetch(`${API_BASE_URL}/calendar/feed-token`, { method: 'POST', headers: { 'Authorization': `Bearer ${token}` } });
+        if (!res.ok) throw new Error('feed token failed');
+        const data = await res.json();
+        calendarUrl = `${API_BASE_URL}/calendar/feed?token=${data.token}`;
+      } catch { alert("שגיאה ביצירת קישור ליומן. אנא נסה שוב."); return; }
+    }
     else if (myCourses.length > 0) { calendarUrl = `${API_BASE_URL}/calendar/feed?courses=${myCourses.join(',')}`; }
     else { alert("אין קורסים מסומנים לסנכרון."); return; }
     navigator.clipboard.writeText(calendarUrl).then(() => { setIsCalendarCopied(true); setTimeout(() => setIsCalendarCopied(false), 2000); }).catch(() => { alert("שגיאה בהעתקת הקישור ליומן. אנא נסה שוב."); });
