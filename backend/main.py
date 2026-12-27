@@ -1647,10 +1647,11 @@ def update_attachment(attachment_id: int, data: AttachmentUpdate, current_user: 
     user = db.query(DBUser).filter(DBUser.id == current_user["id"]).first()
     if attachment.user_id != current_user["id"] and user.role not in ["admin", "owner"]:
         raise HTTPException(status_code=403, detail="Not authorized to edit this file")
-    if os.path.splitext(data.filename or "")[1].lower() not in ALLOWED_UPLOAD_EXTS:
-        raise HTTPException(status_code=400, detail="File type is not allowed")
-
-    attachment.filename = data.filename
+    # Extension is immutable: strip whatever was typed, keep the original.
+    base = os.path.splitext(os.path.basename((data.filename or "").strip()))[0].strip()
+    if not base:
+        raise HTTPException(status_code=400, detail="Filename is empty")
+    attachment.filename = base + os.path.splitext(attachment.filename or "")[1]
     db.commit()
     return {"success": True}
 
@@ -1704,10 +1705,14 @@ def download_attachment(attachment_id: int, expires: int, sig: str, db: Session 
         content_type, _ = mimetypes.guess_type(att.filename)
         if os.path.splitext(att.filename or "")[1].lower() not in INLINE_SAFE_EXTS:
             content_type = "application/octet-stream"
+        headers = safe_download_headers(att.filename)
+        headers["Content-Length"] = str(s3_response.get('ContentLength', 0))
+        print(f"Attachment download id={attachment_id} ext={os.path.splitext(att.filename or '')[1]} "
+              f"disposition={headers['Content-Disposition'].split(';')[0]} bytes={headers['Content-Length']}")
         return StreamingResponse(
             file_stream(s3_response),
             media_type=content_type or "application/octet-stream",
-            headers=safe_download_headers(att.filename)
+            headers=headers
         )
     except Exception as e:
         print(f"MinIO Download Error: {e}")

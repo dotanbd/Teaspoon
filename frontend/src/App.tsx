@@ -307,10 +307,13 @@ export default function App() {
     e.preventDefault();
     e.stopPropagation();
 
-    // Instantly open a blank tab (Crucial to bypass popup blockers)
-    const newTab = window.open('', '_blank');
+    // Inline-safe types open in a new tab; other types download in-page
+    // (a new tab + attachment disposition looks like a silent failure).
+    const ext = att.filename?.includes('.') ? att.filename.substring(att.filename.lastIndexOf('.')).toLowerCase() : '';
+    const inlineSafe = ['.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(ext);
+    const newTab = inlineSafe ? window.open('', '_blank') : null;
 
-    if (!newTab) {
+    if (inlineSafe && !newTab) {
       alert("הדפדפן חסם את פתיחת החלון. אנא אשר חלונות קופצים (Pop-ups) עבור אתר זה.");
       return;
     }
@@ -334,11 +337,20 @@ export default function App() {
         ? data.url
         : `${API_BASE_URL.replace('/api/v2', '')}${data.url}`;
 
-      newTab.location.href = fullUrl;
+      if (newTab) {
+        newTab.location.href = fullUrl;
+      } else {
+        const a = document.createElement('a');
+        a.href = fullUrl;
+        a.download = att.filename || '';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
 
     } catch (error) {
       console.error("Link generation failed:", error);
-      newTab.close(); // Prevent user from staring at a dead white page
+      if (newTab) newTab.close(); // Prevent user from staring at a dead white page
       alert("שגיאה בגישה לקובץ. אנא נסה שוב.");
     } finally {
       setDownloadingAttachmentId(null);
@@ -1171,10 +1183,11 @@ export default function App() {
     if (!token || !editFileName.trim()) return;
     const oldName = assignments.find(a => a.id === assignmentId)?.attachments.find(a => a.id === attachmentId)?.filename;
     const extension = oldName?.includes('.') ? oldName.substring(oldName.lastIndexOf('.')) : '';
-    const finalName = editFileName.includes('.') ? editFileName : `${editFileName}${extension}`;
+    const baseName = editFileName.replace(/\.[^.]+$/, '').trim();
+    const finalName = `${baseName}${extension}`;
     setAssignments(prev => prev.map(a => a.id === assignmentId ? { ...a, attachments: (a.attachments || []).map(att => att.id === attachmentId ? { ...att, filename: finalName } : att) } : a));
     setEditingFileId(null);
-    try { await fetch(`${API_BASE_URL}/attachments/${attachmentId}`, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` }, body: JSON.stringify({ filename: finalName }) }); } catch { fetchAllData(); }
+    try { const res = await fetch(`${API_BASE_URL}/attachments/${attachmentId}`, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` }, body: JSON.stringify({ filename: finalName }) }); if (!res.ok) { alert("שגיאה בשינוי שם הקובץ."); fetchAllData(); } } catch { fetchAllData(); }
   };
 
   const handleDeleteAttachment = async (assignmentId: number, attachmentId: number) => {
