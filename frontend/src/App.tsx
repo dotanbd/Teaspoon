@@ -256,6 +256,30 @@ export default function App() {
     }
   };
 
+
+  const handleMoodleUpload = async (file: File) => {
+    setIsSyncingMoodle(true);
+    setMoodleSyncResult(null);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const res = await fetch(`${API_BASE_URL}/sync/moodle/upload`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` },
+        body: formData
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Upload failed');
+      setMoodleSyncResult({ success: true, message: `הסנכרון הושלם! ${data.synced_count} מטלות עודכנו בהצלחה.` });
+      fetchAllData();
+    } catch (error) {
+      const detail = error instanceof Error && error.message !== 'Upload failed' ? ` (${error.message})` : '';
+      setMoodleSyncResult({ success: false, message: `אירעה שגיאה בסינכרון מהקובץ.${detail}` });
+    } finally {
+      setIsSyncingMoodle(false);
+    }
+  };
+
   // File Interaction State
   const [uploadingId, setUploadingId] = useState<number | null>(null);
   const [editingFileId, setEditingFileId] = useState<number | null>(null);
@@ -2271,6 +2295,21 @@ export default function App() {
                 )}
                 <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                   <span className="font-bold">איך משיגים את הקישור?</span> היכנסו למודל &gt; לחצו על 'צפיה בלוח אירועים...' בסרגל הצד &gt; מצאו בתחתית הדף את הקישור 'ניהול לוחות־שנה (חיצוניים)' &gt; ייצוא לוח שנה &gt; סמנו 'כל האירועים' ו־'60 הימים...' &gt; "קבלת כתובת URL" והעתיקו לכאן.
+                </p>
+              </div>
+
+
+              <div className="space-y-3 border-t border-slate-200 dark:border-slate-700 pt-5">
+                <label className="text-sm font-bold text-slate-700 dark:text-slate-300 block">או העלו קובץ .ics שהורדתם מהמודל:</label>
+                <input
+                  type="file"
+                  accept=".ics,text/calendar"
+                  disabled={isSyncingMoodle}
+                  onChange={(e) => { const f = e.target.files?.[0]; if (f) handleMoodleUpload(f); e.target.value = ''; }}
+                  className="w-full text-sm bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg px-4 py-3 dark:text-white file:ml-3 file:px-3 file:py-1 file:rounded-lg file:border-0 file:bg-orange-100 file:text-orange-700 file:font-bold disabled:opacity-50"
+                />
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  אם הסנכרון מהקישור נכשל: במודל, באותו מסך ייצוא לוח שנה, לחצו 'ייצוא' כדי להוריד קובץ .ics והעלו אותו כאן.
                 </p>
               </div>
 
