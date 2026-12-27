@@ -82,6 +82,8 @@ GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI", "https://api.myteaspoon.t
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://myteaspoon.tech")
 JWT_SECRET = os.getenv("JWT_SECRET")
 APP_SECRET = os.getenv("SECRET_KEY").encode()
+if not JWT_SECRET or not APP_SECRET:
+    raise RuntimeError("JWT_SECRET and APP_SECRET must be set in the environment")
 
 # --- MinIO Configuration ---
 MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://minio:9000")
@@ -125,24 +127,21 @@ async def lifespan(app: FastAPI):
     # --- SHUTDOWN LOGIC ---
     print("Shutting down Moodle Sync Scheduler...")
     scheduler.shutdown()
-app = FastAPI(title="Teaspoon API", lifespan=lifespan)
+app = FastAPI(title="Teaspoon API", lifespan=lifespan,
+              docs_url="/docs" if os.getenv("ENABLE_API_DOCS") == "1" else None,
+              redoc_url=None, openapi_url="/openapi.json" if os.getenv("ENABLE_API_DOCS") == "1" else None)
 
 # Robust CORS handling with regex catch-all
-allowed_origins = [
-    "https://myteaspoon.tech",
-    "http://localhost:5173",
-    "http://localhost:3000",
-]
+allowed_origins = ["https://myteaspoon.tech", "https://dev.myteaspoon.tech"]
 if FRONTEND_URL and FRONTEND_URL not in allowed_origins:
     allowed_origins.append(FRONTEND_URL.strip().rstrip("/"))
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    allow_origin_regex=r"https?://([a-zA-Z0-9-]+\.)*myteaspoon\.tech",  # Catches any subdomain mismatch
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
@@ -181,12 +180,23 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token", auto_error=False)
 
 
 # --- Helper Functions ---
+def _user_from_token(token, db):
+    payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+    if payload.get("scope"):  # scoped tokens (e.g. calendar feed) are not auth tokens
+        raise ValueError("scoped token")
+    user = db.query(DBUser).filter(DBUser.id == payload.get("id")).first()
+    if not user:
+        raise ValueError("user no longer exists")
+    payload["role"] = user.role  # role from DB, not the (possibly stale) token
+    return payload
+
+
 def get_optional_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
     if not token:
         return None
     try:
-        return jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
-    except:
+        return _user_from_token(token, db)
+    except Exception:
         return None
 
 
@@ -194,8 +204,8 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        return jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
-    except:
+        return _user_from_token(token, db)
+    except Exception:
         raise HTTPException(status_code=401, detail="Invalid token")
 
 
@@ -251,12 +261,54 @@ def recalculate_user_gpa(user_id: int, db: Session):
 
 
 # MinIO helper functions
-def generate_secure_download_query(attachment_id: int, expires_in_seconds: int = 3600) -> str:
-    """Generates a cryptographically signed query string with an expiration timestamp."""
+def generate_secure_download_query(resource_id: int, kind: str = "attachment", expires_in_seconds: int = 3600) -> str:
+    """Signed download query; kind is part of the signed message so an
+    attachment signature can never be replayed against a summary (or v.v.)."""
     expires_at = int(time.time()) + expires_in_seconds
-    message = f"{attachment_id}:{expires_at}".encode()
+    message = f"{kind}:{resource_id}:{expires_at}".encode()
     signature = hmac.new(APP_SECRET, message, hashlib.sha256).hexdigest()
     return f"?expires={expires_at}&sig={signature}"
+
+
+def verify_download_signature(kind: str, resource_id: int, expires: int, sig: str):
+    if int(time.time()) > expires:
+        raise HTTPException(status_code=403, detail="Download link has expired. Please refresh the page.")
+    expected = hmac.new(APP_SECRET, f"{kind}:{resource_id}:{expires}".encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        raise HTTPException(status_code=403, detail="Invalid or tampered download signature.")
+
+
+# Upload safety: allowlist types, cap size, serve inline only for safe types.
+ALLOWED_UPLOAD_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".txt", ".md",
+                       ".zip", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+                       ".csv", ".py", ".c", ".cpp", ".h", ".java", ".ipynb"}
+INLINE_SAFE_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp"}
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+
+def validate_upload(file: UploadFile) -> str:
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in ALLOWED_UPLOAD_EXTS:
+        raise HTTPException(status_code=400, detail=f"File type {ext or '(none)'} is not allowed")
+    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File is larger than 25 MB")
+    return ext
+
+
+def safe_download_headers(filename: str) -> dict:
+    ext = os.path.splitext(filename or "")[1].lower()
+    disposition = "inline" if ext in INLINE_SAFE_EXTS else "attachment"
+    return {
+        "Content-Disposition": f"{disposition}; filename*=utf-8''{quote(filename)}",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+    }
+
+
+def ensure_assignment_visible(assignment, user_id):
+    """Private (9990999) tasks are invisible to everyone but their owner."""
+    if assignment.course_code == "9990999" and assignment.user_id != user_id:
+        raise HTTPException(status_code=404, detail="Assignment not found")
 
 
 def file_stream(response):
@@ -363,7 +415,7 @@ def fetch_moodle_ics(ics_url: str) -> bytes:
     try:
         response = requests.get(
             ics_url,
-            timeout=(5, 20),
+            timeout=(5, 20), allow_redirects=False,
             headers={
                 "User-Agent": "Teaspoon/1.0 (Moodle calendar sync)",
                 "Accept": "text/calendar, text/plain;q=0.9, */*;q=0.5",
@@ -666,12 +718,25 @@ def reverse_hebrew(text):
 # --- Auth Routes ---
 @app.get("/api/v2/auth/login")
 def login_via_google():
-    google_auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?client_id={GOOGLE_CLIENT_ID}&response_type=code&redirect_uri={GOOGLE_REDIRECT_URI}&scope=openid%20email%20profile&access_type=offline"
+    nonce = uuid.uuid4().hex
+    ts = int(time.time())
+    sig = hmac.new(APP_SECRET, f"oauth:{nonce}:{ts}".encode(), hashlib.sha256).hexdigest()
+    state = f"{nonce}.{ts}.{sig}"
+    google_auth_url = (f"https://accounts.google.com/o/oauth2/v2/auth?client_id={GOOGLE_CLIENT_ID}"
+                       f"&response_type=code&redirect_uri={GOOGLE_REDIRECT_URI}"
+                       f"&scope=openid%20email%20profile&state={state}")
     return RedirectResponse(url=google_auth_url)
 
 
 @app.get("/api/v2/auth/callback")
-async def google_auth_callback(code: str, db: Session = Depends(get_db)):
+async def google_auth_callback(code: str, state: str = "", db: Session = Depends(get_db)):
+    try:
+        nonce, ts, sig = state.split(".")
+        expected = hmac.new(APP_SECRET, f"oauth:{nonce}:{ts}".encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected) or int(time.time()) - int(ts) > 600:
+            raise ValueError("bad state")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid OAuth state")
     async with httpx.AsyncClient() as client:
         token_res = await client.post("https://oauth2.googleapis.com/token", data={
             "client_id": GOOGLE_CLIENT_ID,
@@ -682,8 +747,8 @@ async def google_auth_callback(code: str, db: Session = Depends(get_db)):
         })
         token_data = token_res.json()
         if "access_token" not in token_data:
-            error_msg = token_data.get("error_description", token_data.get("error", "Unknown error"))
-            raise HTTPException(status_code=400, detail=f"Google Error: {error_msg}")
+            print(f"Google OAuth error: {token_data.get('error')}")
+            raise HTTPException(status_code=400, detail="Google sign-in failed")
 
         user_res = await client.get("https://www.googleapis.com/oauth2/v2/userinfo",
                                     headers={"Authorization": f"Bearer {token_data['access_token']}"})
@@ -779,11 +844,9 @@ def update_course(course_code: str, course_data: dict, current_user: dict = Depe
     is_trusted = user.role in ["admin", "owner"]
 
     # Filter frontend keys to match EXACTLY what exists in the database
-    valid_data = {}
-    dummy = course if course else DBCourse()
-    for key, value in course_data.items():
-        if hasattr(dummy, key) and not key.startswith("_"):
-            valid_data[key] = value
+    COURSE_EDITABLE_FIELDS = {"name", "hw_weight", "hw_keep", "ww_weight", "exam_weight",
+                              "exam_keep", "credits", "semester_code", "description"}
+    valid_data = {k: v for k, v in course_data.items() if k in COURSE_EDITABLE_FIELDS}
 
     if not course:
         new_course = DBCourse(code=course_code, **valid_data)
@@ -963,7 +1026,7 @@ def get_assignments(semester_code: Optional[str] = None, optional_user: dict = D
 
     assignments = db.query(DBAssignment).filter(and_(*conditions)).all()
 
-    print(f"DEBUG: Fetched {len(assignments)} assignments for semester '{semester_code}' with user context: {optional_user}")
+    print(f"Fetched {len(assignments)} assignments for semester '{semester_code}'")
 
     results = []
     for a in assignments:
@@ -971,7 +1034,7 @@ def get_assignments(semester_code: Optional[str] = None, optional_user: dict = D
         for att in a.attachments:
             try:
                 # Generate a mathematically un-guessable 1-hour presigned URL
-                secure_query = generate_secure_download_query(att.id, expires_in_seconds=3600)
+                secure_query = generate_secure_download_query(att.id, kind="attachment", expires_in_seconds=3600)
                 url = f"{MINIO_PUBLIC_URL}/api/v2/attachments/{att.id}/download{secure_query}"
 
                 # Dynamically calculate likes and user status
@@ -1052,6 +1115,10 @@ def update_assignment(assignment_id: int, assignment: AssignmentCreate,
     db_assignment = db.query(DBAssignment).filter(DBAssignment.id == assignment_id).first()
     if not db_assignment:
         raise HTTPException(status_code=404, detail="Assignment not found")
+    ensure_assignment_visible(db_assignment, current_user["id"])
+    if assignment.course_code == "9990999" and db_assignment.course_code != "9990999" \
+            and db_assignment.user_id != current_user["id"]:
+        raise HTTPException(status_code=403, detail="Cannot move a public assignment into private tasks")
 
     old_data = {
         "title": db_assignment.title,
@@ -1062,12 +1129,12 @@ def update_assignment(assignment_id: int, assignment: AssignmentCreate,
     }
 
     # Always apply changes optimistically
-    for key, value in assignment.dict().items():
+    for key, value in assignment.dict(exclude={"user_id"}).items():
         setattr(db_assignment, key, value)
 
     # Send for admin approval if not owner or admin
     user = db.query(DBUser).filter(DBUser.id == current_user["id"]).first()
-    is_trusted = user and user.role in ["admin", "owner"] or user.id == db_assignment.user_id
+    is_trusted = bool(user) and (user.role in ["admin", "owner"] or user.id == db_assignment.user_id)
     if not is_trusted and assignment.course_code != "9990999":
         audit_log = DBAuditLog(
             user_id=user.id,
@@ -1112,16 +1179,16 @@ def delete_assignment(assignment_id: int, current_user: dict = Depends(get_write
     user = db.query(DBUser).filter(DBUser.id == current_user["id"]).first()
     db_assignment = db.query(DBAssignment).filter(DBAssignment.id == assignment_id).first()
 
+    if not db_assignment:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    ensure_assignment_visible(db_assignment, current_user["id"])
     if (not user or user.role not in ["admin", "owner"]) and len(db_assignment.attachments) > 0:
         raise HTTPException(
             status_code=400, 
             detail="Cannot delete assignment because it has attachments. Delete the attachments first."
         )
 
-    if not db_assignment:
-        raise HTTPException(status_code=404, detail="Assignment not found")
-
-    is_trusted = user and user.role in ["admin", "owner"] or user.id == db_assignment.user_id
+    is_trusted = bool(user) and (user.role in ["admin", "owner"] or user.id == db_assignment.user_id)
 
     # If untrusted, just create the ticket and leave the data alone!
     if not is_trusted and db_assignment.course_code != "9990999":
@@ -1174,7 +1241,10 @@ def delete_assignment(assignment_id: int, current_user: dict = Depends(get_write
 
 @app.post("/api/v2/assignments/{assignment_id}/toggle")
 def toggle_assignment(assignment_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
-    # Query the new grading model instead of the old association table
+    assignment = db.query(DBAssignment).filter(DBAssignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    ensure_assignment_visible(assignment, current_user["id"])
     existing_link = db.query(DBUserAssignment).filter(
         DBUserAssignment.user_id == current_user['id'],
         DBUserAssignment.assignment_id == assignment_id
@@ -1195,6 +1265,10 @@ def toggle_assignment(assignment_id: int, current_user: dict = Depends(get_curre
 @app.post("/api/v2/assignments/{assignment_id}/grade")
 def update_assignment_grade(assignment_id: int, grade_data: GradeUpdate, current_user: dict = Depends(get_current_user),
                             db: Session = Depends(get_db)):
+    assignment = db.query(DBAssignment).filter(DBAssignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    ensure_assignment_visible(assignment, current_user["id"])
     entry = db.query(DBUserAssignment).filter_by(user_id=current_user["id"], assignment_id=assignment_id).first()
     if not entry:
         entry = DBUserAssignment(user_id=current_user["id"], assignment_id=assignment_id, grade=grade_data.grade)
@@ -1341,10 +1415,14 @@ async def import_transcript(
     current_user: dict = Depends(get_current_user), 
     db: Session = Depends(get_db)
 ):
-    content = await file.read()
+    content = await file.read(10 * 1024 * 1024 + 1)
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Transcript PDF is larger than 10 MB")
     imported_count = 0
     
     with pdfplumber.open(io.BytesIO(content)) as pdf:
+        if len(pdf.pages) > 50:
+            raise HTTPException(status_code=400, detail="Transcript PDF has too many pages")
         for page in pdf.pages:
             text = page.extract_text(layout=True)
             if not text:
@@ -1424,13 +1502,23 @@ async def import_transcript(
                         
                     imported_count += 1
                 except Exception as e:
-                    print(f"Transcript parse skip: {line} -> {e}")
+                    print(f"Transcript parse skip: {type(e).__name__}")
                     continue
                     
     db.commit()
     return {"message": "Success", "imported": imported_count}
 
 # --- Calendar Routes ---
+@app.post("/api/v2/calendar/feed-token")
+def mint_calendar_feed_token(current_user: dict = Depends(get_current_user)):
+    """Scoped, feed-only token for calendar apps (never the full auth JWT)."""
+    token = jwt.encode(
+        {"id": current_user["id"], "scope": "calendar_feed",
+         "exp": datetime.utcnow() + timedelta(days=180)},
+        JWT_SECRET, algorithm="HS256")
+    return {"token": token}
+
+
 @app.get("/api/v2/calendar/feed")
 def get_calendar_feed(token: Optional[str] = None, courses: Optional[str] = None, db: Session = Depends(get_db)):
     target_courses = []
@@ -1439,6 +1527,8 @@ def get_calendar_feed(token: Optional[str] = None, courses: Optional[str] = None
     if token:
         try:
             payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+            if payload.get("scope") != "calendar_feed":
+                raise ValueError("not a calendar feed token")
             user_id = payload.get("id")
             user = db.query(DBUser).filter(DBUser.id == user_id).first()
             if user:
@@ -1523,18 +1613,19 @@ def get_calendar_feed(token: Optional[str] = None, courses: Optional[str] = None
 # --- File Attachments ---
 @app.post("/api/v2/assignments/{assignment_id}/attachments")
 async def upload_attachment(assignment_id: int, file: UploadFile = File(...), category: str = Form("assignment"),
-                            current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+                            current_user: dict = Depends(get_write_user), db: Session = Depends(get_db)):
     assignment = db.query(DBAssignment).filter(DBAssignment.id == assignment_id).first()
     if not assignment:
         raise HTTPException(status_code=404, detail="Assignment not found")
+    ensure_assignment_visible(assignment, current_user["id"])
 
-    ext = os.path.splitext(file.filename)[1]
+    ext = validate_upload(file)
     object_name = f"{uuid.uuid4()}{ext}"
 
     try:
         s3_client.upload_fileobj(file.file, BUCKET_NAME, object_name)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"MinIO Upload Error: {str(e)}")
+        print(f"MinIO upload error: {e}"); raise HTTPException(status_code=500, detail="Upload failed")
 
     new_attachment = DBAttachment(assignment_id=assignment_id, user_id=current_user["id"], filename=file.filename,
                                   object_name=object_name, category=category)
@@ -1554,8 +1645,10 @@ def update_attachment(attachment_id: int, data: AttachmentUpdate, current_user: 
         raise HTTPException(status_code=404, detail="Attachment not found")
 
     user = db.query(DBUser).filter(DBUser.id == current_user["id"]).first()
-    if attachment.user_id != current_user["id"] and user.role != "admin":
+    if attachment.user_id != current_user["id"] and user.role not in ["admin", "owner"]:
         raise HTTPException(status_code=403, detail="Not authorized to edit this file")
+    if os.path.splitext(data.filename or "")[1].lower() not in ALLOWED_UPLOAD_EXTS:
+        raise HTTPException(status_code=400, detail="File type is not allowed")
 
     attachment.filename = data.filename
     db.commit()
@@ -1570,7 +1663,7 @@ def delete_attachment(attachment_id: int, current_user: dict = Depends(get_curre
         raise HTTPException(status_code=404, detail="Attachment not found")
 
     user = db.query(DBUser).filter(DBUser.id == current_user["id"]).first()
-    if attachment.user_id != current_user["id"] and user.role != "admin":
+    if attachment.user_id != current_user["id"] and user.role not in ["admin", "owner"]:
         raise HTTPException(status_code=403, detail="Not authorized to delete this file")
 
     try:
@@ -1584,34 +1677,22 @@ def delete_attachment(attachment_id: int, current_user: dict = Depends(get_curre
 
 
 @app.get("/api/v2/attachments/{attachment_id}/generate-link")
-def generate_download_link(attachment_id: int, current_user: dict = Depends(get_current_user)):
-    """Mints a fresh 60-second HMAC signature for the proxy download endpoint."""
-
-    # 1. Set expiration to exactly 60 seconds from right now
-    expires = int(time.time()) + 60
-
-    # 2. Cryptographically sign the payload exactly as the proxy expects it
-    message = f"{attachment_id}:{expires}".encode()
-    sig = hmac.new(APP_SECRET, message, hashlib.sha256).hexdigest()
-
-    # 3. Construct the relative secure URL
-    download_url = f"/api/v2/attachments/{attachment_id}/download?expires={expires}&sig={sig}"
-
-    return {"url": download_url}
+def generate_download_link(attachment_id: int, current_user: dict = Depends(get_current_user),
+                           db: Session = Depends(get_db)):
+    """Mints a fresh 60-second HMAC signature, only for visible attachments."""
+    att = db.query(DBAttachment).filter(DBAttachment.id == attachment_id).first()
+    if not att:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    assignment = db.query(DBAssignment).filter(DBAssignment.id == att.assignment_id).first()
+    if assignment:
+        ensure_assignment_visible(assignment, current_user["id"])
+    query = generate_secure_download_query(attachment_id, kind="attachment", expires_in_seconds=60)
+    return {"url": f"/api/v2/attachments/{attachment_id}/download{query}"}
 
 
 @app.get("/api/v2/attachments/{attachment_id}/download")
 def download_attachment(attachment_id: int, expires: int, sig: str, db: Session = Depends(get_db)):
-    # Check if the link has expired
-    if int(time.time()) > expires:
-        raise HTTPException(status_code=403, detail="Download link has expired. Please refresh the page.")
-
-    # Cryptographically verify that nobody tampered with the ID or timestamp
-    expected_message = f"{attachment_id}:{expires}".encode()
-    expected_sig = hmac.new(APP_SECRET, expected_message, hashlib.sha256).hexdigest()
-
-    if not hmac.compare_digest(sig, expected_sig):
-        raise HTTPException(status_code=403, detail="Invalid or tampered download signature.")
+    verify_download_signature("attachment", attachment_id, expires, sig)
 
     att = db.query(DBAttachment).filter(DBAttachment.id == attachment_id).first()
     if not att:
@@ -1621,12 +1702,12 @@ def download_attachment(attachment_id: int, expires: int, sig: str, db: Session 
         s3_response = s3_client.get_object(Bucket=BUCKET_NAME, Key=att.object_name)
 
         content_type, _ = mimetypes.guess_type(att.filename)
-        encoded_filename = quote(att.filename)
-
+        if os.path.splitext(att.filename or "")[1].lower() not in INLINE_SAFE_EXTS:
+            content_type = "application/octet-stream"
         return StreamingResponse(
             file_stream(s3_response),
             media_type=content_type or "application/octet-stream",
-            headers={"Content-Disposition": f"inline; filename*=utf-8''{encoded_filename}"}
+            headers=safe_download_headers(att.filename)
         )
     except Exception as e:
         print(f"MinIO Download Error: {e}")
@@ -1652,7 +1733,7 @@ def get_summaries(course_code: str, optional_user: dict = Depends(get_optional_u
     results = []
 
     for s in summaries:
-        secure_query = generate_secure_download_query(s.id, expires_in_seconds=3600)
+        secure_query = generate_secure_download_query(s.id, kind="summary", expires_in_seconds=3600)
         url = f"{MINIO_PUBLIC_URL}/api/v2/summaries/{s.id}/download{secure_query}"
         likes_count = db.query(DBSummaryLike).filter(DBSummaryLike.summary_id == s.id).count()
         is_liked = False
@@ -1690,13 +1771,13 @@ async def upload_summary(course_code: str = Form(...), filename: str = Form(...)
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
 
-    ext = os.path.splitext(file.filename)[1]
+    ext = validate_upload(file)
     object_name = f"summary_{uuid.uuid4()}{ext}"
 
     try:
         s3_client.upload_fileobj(file.file, SUMMARIES_BUCKET, object_name)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"MinIO Upload Error: {str(e)}")
+        print(f"MinIO upload error: {e}"); raise HTTPException(status_code=500, detail="Upload failed")
 
     new_summary = DBSummary(
         course_code=course_code,
@@ -1738,15 +1819,18 @@ async def update_summary(summary_id: int, filename: str = Form(...), file: Optio
     if summary.uploader_id != user.id and user.role not in ["admin", "owner"]:
         raise HTTPException(status_code=403, detail="Not authorized to edit this summary")
 
+    if os.path.splitext(filename or "")[1].lower() not in ALLOWED_UPLOAD_EXTS:
+        raise HTTPException(status_code=400, detail="File type is not allowed")
     old_filename = summary.filename
     summary.filename = filename
 
     # Overwrite file in MinIO if provided
     if file:
+        validate_upload(file)
         try:
             s3_client.upload_fileobj(file.file, SUMMARIES_BUCKET, summary.object_name)
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"MinIO Upload Error: {str(e)}")
+            print(f"MinIO upload error: {e}"); raise HTTPException(status_code=500, detail="Upload failed")
 
     db.flush()
     if user.role not in ["admin", "owner"]:
@@ -1773,7 +1857,9 @@ def admin_preview_summary(summary_id: int, token: str, db: Session = Depends(get
         user = db.query(DBUser).filter(DBUser.id == payload.get("id")).first()
         if not user or user.role not in ["admin", "owner"]:
             raise HTTPException(status_code=403, detail="Admin access required")
-    except:
+    except HTTPException:
+        raise
+    except Exception:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
 
     summary = db.query(DBSummary).filter(DBSummary.id == summary_id).first()
@@ -1783,10 +1869,12 @@ def admin_preview_summary(summary_id: int, token: str, db: Session = Depends(get
     try:
         s3_response = s3_client.get_object(Bucket=SUMMARIES_BUCKET, Key=summary.object_name)
         content_type, _ = mimetypes.guess_type(summary.filename)
+        if os.path.splitext(summary.filename or "")[1].lower() not in INLINE_SAFE_EXTS:
+            content_type = "application/octet-stream"
         return StreamingResponse(
             file_stream(s3_response),
             media_type=content_type or "application/octet-stream",
-            headers={"Content-Disposition": f"inline; filename*=utf-8''{quote(summary.filename)}"}
+            headers=safe_download_headers(summary.filename)
         )
     except Exception:
         raise HTTPException(status_code=500, detail="Storage read error")
@@ -1833,21 +1921,13 @@ def delete_summary(summary_id: int, current_user: dict = Depends(get_current_use
 
 @app.get("/api/v2/summaries/{summary_id}/download")
 def download_summary(summary_id: int, expires: int, sig: str, db: Session = Depends(get_db)):
-    if int(time.time()) > expires:
-        raise HTTPException(status_code=403, detail="Download link has expired. Please refresh the page.")
-
-    expected_message = f"{summary_id}:{expires}".encode()
-    expected_sig = hmac.new(APP_SECRET, expected_message, hashlib.sha256).hexdigest()
-
-    if not hmac.compare_digest(sig, expected_sig):
-        raise HTTPException(status_code=403, detail="Invalid signature.")
+    verify_download_signature("summary", summary_id, expires, sig)
 
     summary = db.query(DBSummary).filter(DBSummary.id == summary_id).first()
     if not summary:
         raise HTTPException(status_code=404, detail="Summary not found")
 
     try:
-        print(f"DEBUG: Requesting from Bucket: '{SUMMARIES_BUCKET}', Key: '{summary.object_name}'")
         s3_response = s3_client.get_object(Bucket=SUMMARIES_BUCKET, Key=summary.object_name)
 
         # Extract the missing extension from the S3 object key (e.g., ".pdf")
@@ -1861,21 +1941,18 @@ def download_summary(summary_id: int, expires: int, sig: str, db: Session = Depe
         # URL-encode it safely
         encoded_filename = quote(full_filename)
 
-        content_type = s3_response.get('ContentType')
-        if not content_type or content_type in ['application/octet-stream', 'binary/octet-stream']:
-            guessed_type, _ = mimetypes.guess_type(full_filename)
-            content_type = guessed_type or 'application/octet-stream'
-
-        return StreamingResponse(
-            file_stream(s3_response),
-            media_type=content_type,
-            headers={
-                "Content-Disposition": f"inline; filename*=utf-8''{encoded_filename}",
-                "Content-Length": str(s3_response.get('ContentLength', 0))
-            }
-        )
+        if os.path.splitext(full_filename)[1].lower() in INLINE_SAFE_EXTS:
+            content_type, _ = mimetypes.guess_type(full_filename)
+        else:
+            content_type = "application/octet-stream"
+        headers = safe_download_headers(full_filename)
+        headers["Content-Length"] = str(s3_response.get('ContentLength', 0))
+        return StreamingResponse(file_stream(s3_response), media_type=content_type, headers=headers)
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        print(f"Summary download error: {e}")
+        raise HTTPException(status_code=500, detail="Error retrieving file from storage")
 
 
 # --- Admin Dashboard Routes ---
@@ -1906,7 +1983,7 @@ def update_user_role(target_user_id: int, role_data: RoleUpdate, admin: DBUser =
 @app.get("/api/v2/admin/logs")
 def get_audit_logs(limit: int = 50, admin: DBUser = Depends(get_admin_user), db: Session = Depends(get_db)):
     # Only fetch PENDING logs!
-    logs = db.query(DBAuditLog).filter(DBAuditLog.status == "PENDING").order_by(DBAuditLog.id.desc()).limit(limit).all()
+    logs = db.query(DBAuditLog).filter(DBAuditLog.status == "PENDING").order_by(DBAuditLog.id.desc()).limit(max(1, min(limit, 200))).all()
 
     result = []
     for log in logs:
@@ -2250,7 +2327,11 @@ def update_degree_progress(req: ProgressUpdateReq, db: Session = Depends(get_db)
 
     db.commit()
     db.refresh(db_user)
-    return db_user
+    return {"id": db_user.id, "total_credits": db_user.total_credits,
+            "weighted_sum": db_user.weighted_sum, "binary_credits": db_user.binary_credits,
+            "previous_total_credits": db_user.previous_total_credits,
+            "previous_weighted_sum": db_user.previous_weighted_sum,
+            "previous_binary_credits": db_user.previous_binary_credits}
 
 
 @app.post("/api/v2/users/me/progress/undo")
@@ -2264,7 +2345,11 @@ def undo_degree_progress(db: Session = Depends(get_db), current_user: dict = Dep
     db_user.binary_credits = db_user.previous_binary_credits or 0.0
     db.commit()
     db.refresh(db_user)
-    return db_user
+    return {"id": db_user.id, "total_credits": db_user.total_credits,
+            "weighted_sum": db_user.weighted_sum, "binary_credits": db_user.binary_credits,
+            "previous_total_credits": db_user.previous_total_credits,
+            "previous_weighted_sum": db_user.previous_weighted_sum,
+            "previous_binary_credits": db_user.previous_binary_credits}
 
 
 @app.post("/api/v2/users/me/progress/reset")
@@ -2281,7 +2366,11 @@ def reset_degree_progress(db: Session = Depends(get_db), current_user: dict = De
     db_user.previous_binary_credits = 0.0
     db.commit()
     db.refresh(db_user)
-    return db_user
+    return {"id": db_user.id, "total_credits": db_user.total_credits,
+            "weighted_sum": db_user.weighted_sum, "binary_credits": db_user.binary_credits,
+            "previous_total_credits": db_user.previous_total_credits,
+            "previous_weighted_sum": db_user.previous_weighted_sum,
+            "previous_binary_credits": db_user.previous_binary_credits}
 
 
 @app.post("/api/v2/users/me/intro-version")
