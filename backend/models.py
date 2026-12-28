@@ -178,4 +178,50 @@ class DBUserGrade(Base):
     is_pass_fail = Column(Boolean, default=False)
 
 
+
+
+class DBStudyCourse(Base):
+    __tablename__ = "study_courses"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    code = Column(String, nullable=False)
+    name = Column(String, nullable=False)
+    label = Column(String, nullable=True)
+    exam_date = Column(String, nullable=True)  # ISO date YYYY-MM-DD
+    confidence = Column(String, default="behind")  # behind | ok | confident
+    current_position = Column(String, default="")
+    next_action = Column(String, default="")
+    stage = Column(String, default="watch")  # watch | map | solve | mix
+    resources = Column(String, default="")
+    sort_order = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    topics = relationship("DBStudyTopic", back_populates="course", cascade="all, delete-orphan")
+    sessions = relationship("DBStudySession", back_populates="course", cascade="all, delete-orphan")
+
+
+class DBStudyTopic(Base):
+    __tablename__ = "study_topics"
+    id = Column(Integer, primary_key=True, index=True)
+    course_id = Column(Integer, ForeignKey("study_courses.id", ondelete="CASCADE"), index=True, nullable=False)
+    title = Column(String, nullable=False)
+    watch = Column(Boolean, default=False)
+    map = Column(Boolean, default=False)
+    solve = Column(Boolean, default=False)
+    mix = Column(Boolean, default=False)
+    sort_order = Column(Integer, default=0)
+    course = relationship("DBStudyCourse", back_populates="topics")
+
+
+class DBStudySession(Base):
+    __tablename__ = "study_sessions"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    course_id = Column(Integer, ForeignKey("study_courses.id", ondelete="CASCADE"), index=True, nullable=False)
+    stage = Column(String, default="solve")
+    minutes = Column(Integer, default=0)
+    note = Column(String, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    course = relationship("DBStudyCourse", back_populates="sessions")
+
+
 Base.metadata.create_all(bind=engine)

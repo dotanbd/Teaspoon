@@ -106,3 +106,44 @@ class GradeCreate(BaseModel):
         if not re.match(r"^\d{3}0\d{3}$", value):
             raise ValueError('Course code must be exactly 7 digits (XXX0XXX)')
         return value
+
+
+class StudyCourseCreate(BaseModel):
+    code: str
+    name: str
+    label: Optional[str] = None
+    exam_date: Optional[str] = None
+    confidence: str = "behind"
+    current_position: str = ""
+    next_action: str = ""
+    stage: str = "watch"
+    resources: str = ""
+
+
+class StudyCourseUpdate(BaseModel):
+    name: Optional[str] = None
+    label: Optional[str] = None
+    exam_date: Optional[str] = None
+    confidence: Optional[str] = None
+    current_position: Optional[str] = None
+    next_action: Optional[str] = None
+    stage: Optional[str] = None
+    resources: Optional[str] = None
+
+
+class StudyTopicCreate(BaseModel):
+    title: str
+
+
+class StudyTopicToggle(BaseModel):
+    stage: str  # watch | map | solve | mix
+    done: bool
+
+
+class StudySessionCreate(BaseModel):
+    course_id: int
+    stage: str = "solve"
+    minutes: int = 0
+    note: str = ""
+    next_action: Optional[str] = None
+    next_stage: Optional[str] = None

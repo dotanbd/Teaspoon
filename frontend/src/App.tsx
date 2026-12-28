@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { getCourseTheme } from './utils/courseThemes';
 import AdminDashboard, { API_BASE_URL } from './components/AdminDashboard';
+import StudyTab from './components/StudyTab';
 import type { AuditLog, CoursesMap } from './components/AdminDashboard';
 import {
   BookOpen, Calendar, Clock, Plus, CheckCircle, RefreshCw,
@@ -92,7 +93,7 @@ const typeTranslations: Record<string, string> = { 'All': 'הכל', 'Assignment'
 export default function App() {
   const [token, setToken] = useState<string | null>(typeof window !== 'undefined' ? localStorage.getItem('teaspoon_jwt') : null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
-  const [currentView, setCurrentView] = useState<'app' | 'admin' | 'summaries' | 'about'>('app');
+  const [currentView, setCurrentView] = useState<'app' | 'admin' | 'summaries' | 'about' | 'study'>('app');
   const [viewMode, setViewMode] = useState<'cards' | 'list'>(() => {
     if (typeof window !== 'undefined') return localStorage.getItem('teaspoon_view_mode') as 'cards' | 'list' || 'cards';
     return 'cards';
@@ -1355,6 +1356,14 @@ export default function App() {
               >
                 אודות
               </button>
+              {userProfile?.role === 'owner' && (
+                <button
+                  onClick={() => setCurrentView('study')}
+                  className={`h-full flex items-center font-bold text-sm border-b-[3px] transition-all pt-[3px] ${currentView === 'study' ? 'border-rose-500 text-rose-600 dark:text-rose-400' : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'}`}
+                >
+                  למידה
+                </button>
+              )}
               {(userProfile?.role === 'admin' || userProfile?.role === 'owner') && (
                 <button
                   onClick={() => setCurrentView('admin')}
@@ -1469,6 +1478,14 @@ export default function App() {
             <Info className="w-4 h-4" /> אודות
           </button>
 
+          {userProfile?.role === 'owner' && (
+            <button
+              onClick={() => setCurrentView('study')}
+              className={`flex-1 flex justify-center items-center gap-1.5 py-2 text-sm font-bold rounded-lg transition-all ${currentView === 'study' ? 'bg-white dark:bg-slate-800 text-rose-600 dark:text-rose-400 shadow-sm' : 'text-slate-500 hover:text-slate-700 dark:text-slate-400'}`}
+            >
+              <BookOpen className="w-4 h-4" /> למידה
+            </button>
+          )}
           {/* Admin Mobile Tab */}
           {(userProfile?.role === 'admin' || userProfile?.role === 'owner') && (
             <button
@@ -1487,7 +1504,9 @@ export default function App() {
             </button>
           )}
         </div>
-        {currentView === 'admin' && token ? (
+        {currentView === 'study' && token && userProfile?.role === 'owner' ? (
+          <StudyTab token={token} />
+        ) : currentView === 'admin' && token ? (
           <div className="w-full">
             <h2 className="text-2xl font-black text-slate-900 dark:text-white mb-6 flex items-center gap-3">
               <ShieldAlert className="w-8 h-8 text-purple-600 dark:text-purple-400" />
