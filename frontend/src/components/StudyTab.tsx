@@ -27,6 +27,11 @@ interface StudyCourse {
   resources: string; last_session_at: string | null; topics: StudyTopic[];
 }
 interface StudySession { id: number; course_id: number; stage: Stage; minutes: number; note: string; created_at: string | null; }
+// Minimal slice of the assignments API (same shape App.tsx uses).
+interface AssignmentLite {
+  id: number; title: string; course_code: string;
+  deadline: string; is_completed: boolean;
+}
 
 function daysUntil(dateStr: string | null): number | null {
   if (!dateStr) return null;
@@ -35,21 +40,69 @@ function daysUntil(dateStr: string | null): number | null {
   return Math.round((exam.getTime() - today.getTime()) / 86400000);
 }
 
-// Next-block ranking: sooner exam, lower confidence and longer untouched
-// all push a course up. Mirrors the Study Space ranking.
-function rankScore(course: StudyCourse): number {
+// Course codes may differ in leading zeros between the study seed
+// (e.g. "0440105") and assignments ("440105"); compare digit-normalized.
+function normalizeCode(code: string): string {
+  const digits = (code || '').replace(/\D/g, '').replace(/^0+/, '');
+  return digits || (code || '').trim();
+}
+
+interface NearestAssignment { title: string; days: number; }
+
+// Nearest OPEN assignment for a course (completed excluded; unmatched
+// course = null). Deadline is the official one, not recommended_deadline.
+function nearestAssignment(course: StudyCourse, assignments: AssignmentLite[]): NearestAssignment | null {
+  const code = normalizeCode(course.code);
+  let best: NearestAssignment | null = null;
+  for (const a of assignments) {
+    if (a.is_completed || normalizeCode(a.course_code) !== code) continue;
+    const when = new Date(a.deadline);
+    if (Number.isNaN(when.getTime())) continue;
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const dueDay = new Date(when); dueDay.setHours(0, 0, 0, 0);
+    const days = Math.round((dueDay.getTime() - today.getTime()) / 86400000);
+    if (!best || days < best.days) best = { title: a.title, days };
+  }
+  return best;
+}
+
+// Assignment urgency boost, capped at 45 so a deadline can lift a course
+// into the next blocks without permanently swamping exam/confidence
+// (existing terms max out around 90 + 30 + 30). Overdue or due
+// today/tomorrow = full 45; then decays linearly to 0 at 14 days out,
+// so a deadline 3 weeks away adds nothing yet.
+function assignmentBoost(nearest: NearestAssignment | null): number {
+  if (!nearest) return 0;
+  if (nearest.days <= 1) return 45;
+  if (nearest.days >= 14) return 0;
+  return 45 * (14 - nearest.days) / 13;
+}
+
+function assignmentBadge(nearest: NearestAssignment | null): string | null {
+  if (!nearest || nearest.days >= 14) return null;
+  if (nearest.days < 0) return `מטלה באיחור ${-nearest.days} ימים`;
+  if (nearest.days === 0) return 'מטלה היום';
+  if (nearest.days === 1) return 'מטלה מחר';
+  return `מטלה בעוד ${nearest.days} ימים`;
+}
+
+// Next-block ranking: sooner exam, lower confidence, longer untouched and
+// a nearer open assignment deadline all push a course up.
+function rankScore(course: StudyCourse, assignments: AssignmentLite[]): number {
   const days = daysUntil(course.exam_date);
   const examScore = days === null ? 0 : Math.max(0, 90 - days);
   const confidenceScore = course.confidence === 'behind' ? 30 : course.confidence === 'ok' ? 10 : 0;
   const staleDays = course.last_session_at
     ? Math.min(30, (Date.now() - new Date(course.last_session_at).getTime()) / 86400000)
     : 30;
-  return examScore + confidenceScore + staleDays;
+  return examScore + confidenceScore + staleDays
+    + assignmentBoost(nearestAssignment(course, assignments));
 }
 
 export default function StudyTab({ token }: { token: string }) {
   const [courses, setCourses] = useState<StudyCourse[]>([]);
   const [sessions, setSessions] = useState<StudySession[]>([]);
+  const [assignments, setAssignments] = useState<AssignmentLite[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<number | null>(null);
@@ -75,6 +128,12 @@ export default function StudyTab({ token }: { token: string }) {
       setCourses(data.courses || []);
       setSessions(data.sessions || []);
       setError(null);
+      // Assignments only feed the ranking boost; a failure here must not
+      // break the tab, so it is best-effort and silent.
+      try {
+        const aRes = await fetch(`${API_BASE_URL}/assignments`, { headers });
+        if (aRes.ok) setAssignments(await aRes.json());
+      } catch { /* ranking without assignment boost */ }
     } catch (err: any) {
       setError(err.message || 'לא הצלחנו לטעון את נתוני הלמידה');
     } finally {
@@ -85,8 +144,8 @@ export default function StudyTab({ token }: { token: string }) {
   useEffect(() => { fetchState(); }, [fetchState]);
 
   const ranked = useMemo(
-    () => [...courses].sort((a, b) => rankScore(b) - rankScore(a)),
-    [courses]);
+    () => [...courses].sort((a, b) => rankScore(b, assignments) - rankScore(a, assignments)),
+    [courses, assignments]);
   const nextBlocks = ranked.slice(0, 3);
 
   const toggleTopic = async (course: StudyCourse, topic: StudyTopic, stage: Stage) => {
@@ -151,7 +210,7 @@ export default function StudyTab({ token }: { token: string }) {
           <BookOpen className="w-5 h-5 sm:w-6 sm:h-6 text-rose-500" /> למידה
         </h1>
         <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-          צפייה ← מפה ← פתרון ← ערבוב. הבלוקים הבאים מדורגים לפי קרבת מבחן, ביטחון וזמן מאז נגעת בקורס.
+          צפייה ← מפה ← פתרון ← ערבוב. הבלוקים הבאים מדורגים לפי קרבת מבחן, ביטחון, זמן מאז נגעת בקורס ומועד הגשה קרוב.
         </p>
       </div>
 
@@ -159,6 +218,8 @@ export default function StudyTab({ token }: { token: string }) {
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         {nextBlocks.map((course, i) => {
           const days = daysUntil(course.exam_date);
+          const nearest = nearestAssignment(course, assignments);
+          const badge = assignmentBadge(nearest);
           return (
             <div key={course.id} className="bg-white dark:bg-slate-800 rounded-2xl p-4 shadow-sm border border-rose-200/60 dark:border-rose-800/50">
               <div className="flex items-center justify-between">
@@ -166,6 +227,11 @@ export default function StudyTab({ token }: { token: string }) {
                 {days !== null && <span className="text-xs font-bold text-slate-500 dark:text-slate-400">מבחן בעוד {days} ימים</span>}
               </div>
               <p className="font-black text-slate-900 dark:text-white mt-1">{course.label || course.name}</p>
+              {badge && (
+                <span title={nearest?.title} className="inline-block mt-1 text-xs font-bold rounded-full px-2 py-0.5 bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400">
+                  {badge}
+                </span>
+              )}
               <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">{course.next_action || '—'}</p>
               <button
                 onClick={() => { setLogCourseId(course.id); setLogStage(course.stage); setExpandedId(course.id); }}
@@ -233,6 +299,8 @@ export default function StudyTab({ token }: { token: string }) {
       {/* Course cards */}
       {ranked.map(course => {
         const days = daysUntil(course.exam_date);
+        const nearest = nearestAssignment(course, assignments);
+        const badge = assignmentBadge(nearest);
         const doneCells = course.topics.reduce(
           (n, t) => n + STAGES.filter(s => t[s.key]).length, 0);
         const totalCells = course.topics.length * STAGES.length;
@@ -250,6 +318,11 @@ export default function StudyTab({ token }: { token: string }) {
               <span className="text-xs font-bold bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300 rounded-full px-2 py-0.5">
                 {CONFIDENCE_LABEL[course.confidence] || course.confidence}
               </span>
+              {badge && (
+                <span title={nearest?.title} className="text-xs font-bold rounded-full px-2 py-0.5 bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400">
+                  {badge}
+                </span>
+              )}
               <span className="text-xs text-slate-400 ms-auto">{doneCells}/{totalCells} תאים</span>
             </div>
             <div className="h-2 bg-slate-100 dark:bg-slate-700 rounded-full mt-3 overflow-hidden">
