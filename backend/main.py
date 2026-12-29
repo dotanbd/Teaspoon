@@ -51,6 +51,9 @@ from models import (
     DBUserCourse,
     DBUserStat,
     DBUserGrade,
+    DBStudyCourse,
+    DBStudyTopic,
+    DBStudySession,
     SessionLocal,
     engine,
 )
@@ -69,7 +72,12 @@ from schemas import (
     ProgressUpdateReq,
     SemesterOut,
     UpdateVersionRequest,
-    RoleUpdate
+    RoleUpdate,
+    StudyCourseCreate,
+    StudyCourseUpdate,
+    StudyTopicCreate,
+    StudyTopicToggle,
+    StudySessionCreate
 )
 
 # Load environment variables from .env file
@@ -227,6 +235,26 @@ def get_write_user(current_user: dict = Depends(get_current_user), db: Session =
     if user and user.role == "restricted":
         raise HTTPException(status_code=403, detail="Your account has been restricted from making edits.")
     return current_user  # Returns the normal payload so your routes don't break
+
+
+# --- Study tab gate ---
+# The Study tab is owner-only for now. To open it to all users later,
+# flip this single constant to False (frontend tab visibility mirrors it
+# in StudyTab/App via the owner role check).
+STUDY_TAB_OWNER_ONLY = True
+
+
+def get_study_user(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Gate for every /study endpoint. Role is read from the DB (via
+    _user_from_token), never trusted from the token alone."""
+    user = db.query(DBUser).filter(DBUser.id == current_user["id"]).first()
+    if not user:
+        raise HTTPException(status_code=403, detail="Study tab is not available for this account.")
+    if STUDY_TAB_OWNER_ONLY and user.role != "owner":
+        raise HTTPException(status_code=403, detail="Study tab is not available for this account.")
+    if user.role == "restricted":
+        raise HTTPException(status_code=403, detail="Your account has been restricted from making edits.")
+    return current_user
 
 
 # --- Grades Helper Functions ---
@@ -2526,3 +2554,262 @@ def advance_semester(payload: AdvanceSemesterPayload,
     db.commit()
 
     return {"status": "success", "message": f"Advanced to {payload.new_semester_name}"}
+
+# ==========================================
+# STUDY TAB (owner-only, see STUDY_TAB_OWNER_ONLY)
+# ==========================================
+STUDY_STAGES = ["watch", "map", "solve", "mix"]
+STUDY_CONFIDENCE = ["behind", "ok", "confident"]
+
+# Seed for the owner's first load: winter 2026-27 courses, exam dates,
+# syllabus topics and positions as of 2026-12-28. Only seeded when the
+# user has no study courses yet; never overwrites existing data.
+STUDY_SEED = [
+    {"code": "1040215", "name": "פונקציות מרוכבות א׳", "label": "Complex", "exam_date": "2027-02-04",
+     "confidence": "behind", "stage": "solve", "resources": "Good recordings on Panopto; decent notes/book",
+     "current_position": "Studied up to harmonic functions & choosing a branch; differentiation/integration practice needed",
+     "next_action": "Solve block: differentiation (Cauchy-Riemann, branches) + start complex integration",
+     "topics": ["מספרים מרוכבים, טופולוגיה במישור, גבול ורציפות", "נגזרות, אנליטיות ומשוואות קושי–רימן",
+                "פונקציות הרמוניות ופונקציות אלמנטריות", "ענפים, פונקציות רב־ערכיות והעתקות קונפורמיות",
+                "אינטגרציה מרוכבת ומסילות", "משפט קושי ונוסחת האינטגרל של קושי",
+                "משפט מוררה, משפט ליוביל ועקרון המקסימום", "סדרות וטורי פונקציות, התכנסות במידה שווה",
+                "טורי חזקות ומשפט טיילור", "טורי לורן, נקודות סינגולריות ואפסים",
+                "משפט השארית וחישוב אינטגרלים ממשיים", "התמרת Z ושימושיה"],
+     "watch_done": 4},
+    {"code": "1040220", "name": "מד״ח ת׳", "label": "PDE", "exam_date": "2027-02-08",
+     "confidence": "behind", "stage": "solve", "resources": "Good recordings on Panopto; decent notes/book",
+     "current_position": "Beginning of topic 4 (2nd-order classification/canonical forms); basic techniques understood, application practice needed",
+     "next_action": "Solve block: characteristics + canonical forms practice, then wave equation",
+     "topics": ["מושגי יסוד, מיון משוואות ופתרון ממשוואות רגילות", "משוואות מסדר ראשון ושיטת האופיינים",
+                "קיום ויחידות למשוואות מסדר ראשון", "משוואות ליניאריות מסדר שני, מיון וצורות קנוניות",
+                "משוואת הגלים: פתרון כללי ונוסחת דלמבר", "משוואת הגלים: מיתר חצי־אינסופי, סימטריה ושימור",
+                "בעיות בקטע סופי והפרדת משתנים", "בדיקת רציפות נגזרות, אינטגרל אנרגיה ויחידות",
+                "משוואות לפלס ופואסון וזהויות גרין", "עקרון המקסימום ומשפט הערך הממוצע",
+                "הפרדת משתנים בקואורדינטות קרטזיות ופולריות", "קירוב בעיות מד״ח בשיטת ההפרשים הסופיים"],
+     "watch_done": 4, "solve_done": 3},
+    {"code": "0440268", "name": "מבוא למבני נתונים ואלגוריתמים", "label": "Algorithms", "exam_date": "2027-02-11",
+     "confidence": "confident", "stage": "solve", "resources": "Decent notes/book",
+     "current_position": "Solid up to Union-Find; refresh needed from week 8 (BFS/DFS onward)",
+     "next_action": "Refresh block: BFS/DFS problem set",
+     "topics": ["מבוא לאלגוריתמים וניתוח סיבוכיות", "מיון: Merge Sort ו־Heap Sort", "מיון: Quicksort",
+                "מינימום/מקסימום וחסמים תחתונים למיון", "מיון בזמן ליניארי וחיפוש", "מבנה הנתונים Union-Find",
+                "מבוא לתורת הגרפים ו־BFS", "אלגוריתם DFS ויישומיו", "עצי פורש מינימום (MST)",
+                "חיפוש מסלולים קלים ביותר", "עצי חיפוש בינאריים", "טבלאות גיבוב (Hash Tables)"],
+     "watch_done": 12, "solve_done": 6},
+    {"code": "1040034", "name": "מבוא להסתברות ח׳", "label": "Probability", "exam_date": "2027-02-15",
+     "confidence": "behind", "stage": "solve", "resources": "Decent notes/book; lean on notes + solving",
+     "current_position": "Between topics 2-3: discrete distributions (Binomial etc.) idea-level only",
+     "next_action": "Map+Solve: discrete distributions table (Binomial/Geometric/Poisson/Hypergeometric) with problems",
+     "topics": ["מרחב הסתברות, הסתברות מותנית ונוסחת ההסתברות השלמה", "נוסחת בייס, אי־תלות ומשתנים מקריים בדידים",
+                "התפלגויות בדידות: בינומית, גיאומטרית, פואסון והיפרגיאומטרית",
+                "משתנים רציפים ופונקציות צפיפות: אחידה, מעריכית, גמא ונורמלית",
+                "פונקציית התפלגות, משתנים מעורבים ותערובות", "פונקציה של משתנה מקרי וסימולציה",
+                "תוחלת ותכונותיה, תוחלת של פונקציה", "שונות, מומנטים ואי־שוויונות צ׳בישב וינסן",
+                "פונקציה יוצרת מומנטים ופונקציה אופיינית",
+                "וקטור מקרי: התפלגות וצפיפות משותפות ושוליות, אי־תלות",
+                "תוחלת מותנית והחלקה (smoothing)", "טרנספורמציות, קונוולוציה, קווריאנס ומקדם מתאם",
+                "התפלגות גאוסית רב־ממדית ומטריצת קווריאנס", "חוק המספרים הגדולים החלש ומשפט הגבול המרכזי"],
+     "watch_done": 2},
+    {"code": "1140101", "name": "מכניקה אנליטית", "label": "Mechanics", "exam_date": "2027-02-24",
+     "confidence": "behind", "stage": "solve", "resources": "Good recordings on YouTube; decent notes/book",
+     "current_position": "Knows up to small oscillations (refresher needed there)",
+     "next_action": "Refresher solve block: small oscillations, then rigid body",
+     "topics": ["מכניקה לגראנז׳ית: לגראנז׳יאן ופעולה", "עקרון הווריאציה והפעולה האקסטרמלית",
+                "אילוצים הולונומיים וכופלי לגראנז׳", "סימטריות ומשפט נתר", "שימור אנרגיה ותנע",
+                "בעיית שני הגופים", "פוטנציאל מרכזי ובעיית קפלר", "תנודות קטנות",
+                "גוף קשיח וזוויות אוילר", "משוואות אוילר וסביבונים", "דינמיקה המילטונית",
+                "אינטגרביליות וכאוס"],
+     "watch_done": 8, "map_done": 7, "solve_done": 7},
+    {"code": "0440105", "name": "תורת המעגלים החשמליים", "label": "Circuits", "exam_date": "2027-02-28",
+     "confidence": "behind", "stage": "watch", "resources": "Good recordings on Panopto; decent notes/book",
+     "current_position": "Up to week 9, missing weeks 5 (Op-Amps) and 7 (logic circuits); sometimes shaky on KCL/KVL",
+     "next_action": "Watch week 5 Op-Amps, then week 7; KCL/KVL smoothing when it comes up",
+     "topics": ["מבוא, מושגי יסוד, חוקי KCL/KVL ומעגלי התנגדות", "מקורות מעשיים, המרת מקורות ושיטת מתחי צמתים",
+                "משפטי רשת: סופרפוזיציה, תבנין ונורטון", "מעגלים לא־ליניאריים, ליניאריזציה ואות קטן",
+                "מגברי שרת (Op-Amps)", "קבלים, סלילים ותופעות מעבר מסדר ראשון (RC/RL)",
+                "מעגלים לוגיים, מודל RC והספק במעגלים ספרתיים", "תופעות מעבר מסדר שני (RLC)",
+                "הספקים במעבר ומבוא לממירי DC-to-DC", "משטר סינוסי מתמיד: פאזורים ועכבות",
+                "פונקציות תמסורת ומסנני LPF/HPF", "מעגלי תהודה, רוחב סרט ומקדם טיב",
+                "צימוד השראתי ושנאים אידיאליים"],
+     "watch_done_topics": [0, 1, 2, 3, 5, 7, 8]},
+]
+
+
+def _seed_study_courses(db: Session, user_id: int):
+    for i, seed in enumerate(STUDY_SEED):
+        course = DBStudyCourse(
+            user_id=user_id, code=seed["code"], name=seed["name"], label=seed["label"],
+            exam_date=seed["exam_date"], confidence=seed["confidence"], stage=seed["stage"],
+            resources=seed["resources"], current_position=seed["current_position"],
+            next_action=seed["next_action"], sort_order=i)
+        db.add(course)
+        db.flush()
+        watch_idx = seed.get("watch_done_topics")
+        for j, title in enumerate(seed["topics"]):
+            db.add(DBStudyTopic(
+                course_id=course.id, title=title, sort_order=j,
+                watch=(j in watch_idx) if watch_idx is not None else j < seed.get("watch_done", 0),
+                map=j < seed.get("map_done", 0),
+                solve=j < seed.get("solve_done", 0),
+                mix=False))
+    db.commit()
+
+
+def _study_course_out(db: Session, course: DBStudyCourse):
+    topics = (db.query(DBStudyTopic).filter(DBStudyTopic.course_id == course.id)
+              .order_by(DBStudyTopic.sort_order, DBStudyTopic.id).all())
+    last = (db.query(DBStudySession).filter(DBStudySession.course_id == course.id)
+            .order_by(DBStudySession.created_at.desc()).first())
+    return {
+        "id": course.id, "code": course.code, "name": course.name, "label": course.label,
+        "exam_date": course.exam_date, "confidence": course.confidence,
+        "current_position": course.current_position or "", "next_action": course.next_action or "",
+        "stage": course.stage, "resources": course.resources or "",
+        "last_session_at": last.created_at.isoformat() if last and last.created_at else None,
+        "topics": [{"id": t.id, "title": t.title, "watch": bool(t.watch), "map": bool(t.map),
+                    "solve": bool(t.solve), "mix": bool(t.mix)} for t in topics],
+    }
+
+
+def _get_owned_study_course(db: Session, user_id: int, course_id: int):
+    course = (db.query(DBStudyCourse)
+              .filter(DBStudyCourse.id == course_id, DBStudyCourse.user_id == user_id).first())
+    if not course:
+        raise HTTPException(status_code=404, detail="Study course not found")
+    return course
+
+
+@app.get("/api/v2/study/state")
+def get_study_state(current_user: dict = Depends(get_study_user), db: Session = Depends(get_db)):
+    courses = (db.query(DBStudyCourse).filter(DBStudyCourse.user_id == current_user["id"])
+               .order_by(DBStudyCourse.sort_order, DBStudyCourse.id).all())
+    if not courses:
+        _seed_study_courses(db, current_user["id"])
+        courses = (db.query(DBStudyCourse).filter(DBStudyCourse.user_id == current_user["id"])
+                   .order_by(DBStudyCourse.sort_order, DBStudyCourse.id).all())
+    sessions = (db.query(DBStudySession).filter(DBStudySession.user_id == current_user["id"])
+                .order_by(DBStudySession.created_at.desc()).limit(30).all())
+    return {
+        "courses": [_study_course_out(db, c) for c in courses],
+        "sessions": [{"id": s.id, "course_id": s.course_id, "stage": s.stage, "minutes": s.minutes,
+                      "note": s.note or "",
+                      "created_at": s.created_at.isoformat() if s.created_at else None}
+                     for s in sessions],
+    }
+
+
+@app.post("/api/v2/study/courses")
+def create_study_course(payload: StudyCourseCreate, current_user: dict = Depends(get_study_user),
+                        db: Session = Depends(get_db)):
+    if payload.confidence not in STUDY_CONFIDENCE or payload.stage not in STUDY_STAGES:
+        raise HTTPException(status_code=400, detail="Invalid confidence or stage")
+    count = db.query(DBStudyCourse).filter(DBStudyCourse.user_id == current_user["id"]).count()
+    course = DBStudyCourse(user_id=current_user["id"], code=payload.code.strip(), name=payload.name.strip(),
+                           label=payload.label, exam_date=payload.exam_date,
+                           confidence=payload.confidence, current_position=payload.current_position,
+                           next_action=payload.next_action, stage=payload.stage,
+                           resources=payload.resources, sort_order=count)
+    db.add(course)
+    db.commit()
+    db.refresh(course)
+    return _study_course_out(db, course)
+
+
+@app.put("/api/v2/study/courses/{course_id}")
+def update_study_course(course_id: int, payload: StudyCourseUpdate,
+                        current_user: dict = Depends(get_study_user), db: Session = Depends(get_db)):
+    course = _get_owned_study_course(db, current_user["id"], course_id)
+    data = payload.dict(exclude_unset=True)
+    if "confidence" in data and data["confidence"] not in STUDY_CONFIDENCE:
+        raise HTTPException(status_code=400, detail="Invalid confidence")
+    if "stage" in data and data["stage"] not in STUDY_STAGES:
+        raise HTTPException(status_code=400, detail="Invalid stage")
+    for field, value in data.items():
+        setattr(course, field, value)
+    db.commit()
+    db.refresh(course)
+    return _study_course_out(db, course)
+
+
+@app.delete("/api/v2/study/courses/{course_id}")
+def delete_study_course(course_id: int, current_user: dict = Depends(get_study_user),
+                        db: Session = Depends(get_db)):
+    course = _get_owned_study_course(db, current_user["id"], course_id)
+    db.delete(course)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/v2/study/courses/{course_id}/topics")
+def add_study_topic(course_id: int, payload: StudyTopicCreate,
+                    current_user: dict = Depends(get_study_user), db: Session = Depends(get_db)):
+    course = _get_owned_study_course(db, current_user["id"], course_id)
+    count = db.query(DBStudyTopic).filter(DBStudyTopic.course_id == course.id).count()
+    topic = DBStudyTopic(course_id=course.id, title=payload.title.strip(), sort_order=count)
+    db.add(topic)
+    db.commit()
+    db.refresh(topic)
+    return {"id": topic.id, "title": topic.title, "watch": False, "map": False,
+            "solve": False, "mix": False}
+
+
+@app.put("/api/v2/study/topics/{topic_id}")
+def toggle_study_topic(topic_id: int, payload: StudyTopicToggle,
+                       current_user: dict = Depends(get_study_user), db: Session = Depends(get_db)):
+    if payload.stage not in STUDY_STAGES:
+        raise HTTPException(status_code=400, detail="Invalid stage")
+    topic = (db.query(DBStudyTopic).join(DBStudyCourse, DBStudyTopic.course_id == DBStudyCourse.id)
+             .filter(DBStudyTopic.id == topic_id, DBStudyCourse.user_id == current_user["id"]).first())
+    if not topic:
+        raise HTTPException(status_code=404, detail="Study topic not found")
+    setattr(topic, payload.stage, payload.done)
+    db.commit()
+    return {"id": topic.id, "title": topic.title, "watch": bool(topic.watch), "map": bool(topic.map),
+            "solve": bool(topic.solve), "mix": bool(topic.mix)}
+
+
+@app.delete("/api/v2/study/topics/{topic_id}")
+def delete_study_topic(topic_id: int, current_user: dict = Depends(get_study_user),
+                       db: Session = Depends(get_db)):
+    topic = (db.query(DBStudyTopic).join(DBStudyCourse, DBStudyTopic.course_id == DBStudyCourse.id)
+             .filter(DBStudyTopic.id == topic_id, DBStudyCourse.user_id == current_user["id"]).first())
+    if not topic:
+        raise HTTPException(status_code=404, detail="Study topic not found")
+    db.delete(topic)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/v2/study/sessions")
+def log_study_session(payload: StudySessionCreate, current_user: dict = Depends(get_study_user),
+                      db: Session = Depends(get_db)):
+    if payload.stage not in STUDY_STAGES:
+        raise HTTPException(status_code=400, detail="Invalid stage")
+    if payload.minutes < 0 or payload.minutes > 24 * 60:
+        raise HTTPException(status_code=400, detail="Invalid minutes")
+    course = _get_owned_study_course(db, current_user["id"], payload.course_id)
+    session = DBStudySession(user_id=current_user["id"], course_id=course.id, stage=payload.stage,
+                             minutes=payload.minutes, note=payload.note.strip())
+    db.add(session)
+    if payload.next_action is not None:
+        course.next_action = payload.next_action
+    if payload.next_stage in STUDY_STAGES:
+        course.stage = payload.next_stage
+    db.commit()
+    db.refresh(session)
+    return {"id": session.id, "course_id": session.course_id, "stage": session.stage,
+            "minutes": session.minutes, "note": session.note or "",
+            "created_at": session.created_at.isoformat() if session.created_at else None}
+
+
+@app.delete("/api/v2/study/sessions/{session_id}")
+def delete_study_session(session_id: int, current_user: dict = Depends(get_study_user),
+                         db: Session = Depends(get_db)):
+    session = (db.query(DBStudySession)
+               .filter(DBStudySession.id == session_id,
+                       DBStudySession.user_id == current_user["id"]).first())
+    if not session:
+        raise HTTPException(status_code=404, detail="Study session not found")
+    db.delete(session)
+    db.commit()
+    return {"ok": True}
