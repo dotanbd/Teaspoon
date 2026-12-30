@@ -1326,8 +1326,15 @@ def sync_moodle_calendar_api(req: MoodleSyncRequest, db: Session = Depends(get_d
                 raise HTTPException(status_code=500, detail=str(e))
             db.commit()
 
+    return _run_manual_moodle_sync(req.ics_url, current_user['id'], db)
+
+
+def _run_manual_moodle_sync(ics_url: str, user_id: int, db: Session):
+    """Shared manual-sync path (pasted link and stored link): same fetch,
+    parse, and error mapping either way. The URL (authtoken) is never
+    returned to the client or logged."""
     try:
-        count = process_moodle_link(req.ics_url, current_user['id'], db)
+        count = process_moodle_link(ics_url, user_id, db)
         return {"status": "success", "synced_count": count}
     except MoodleFetchError as e:
         print(f"Manual Sync fetch error kind={e.kind}: {e.detail}")
@@ -1344,6 +1351,25 @@ def sync_moodle_calendar_api(req: MoodleSyncRequest, db: Session = Depends(get_d
         print(f"Manual Sync Error: {type(e).__name__}: {e}")
         db.rollback()
         raise HTTPException(status_code=500, detail="Failed to parse Moodle calendar")
+
+
+@app.post("/api/v2/sync/moodle/stored")
+def sync_moodle_stored_link_api(db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
+    """Sync now using the link already saved (encrypted) for this user.
+
+    The saved link is masked in /users/me, so the browser cannot re-send
+    it; decrypt server-side and run the same sync as a pasted link. The
+    authtoken never reaches the browser."""
+    db_user = db.query(DBUser).filter(DBUser.id == current_user['id']).first()
+    if not db_user or not db_user.moodle_ics_url:
+        raise HTTPException(status_code=400, detail="No saved Moodle calendar link; paste a link first")
+    try:
+        ics_url = decrypt_moodle_link(db_user.moodle_ics_url)
+    except Exception:
+        raise HTTPException(status_code=500, detail="Saved Moodle link could not be decrypted; paste the link again")
+    if not ics_url:
+        raise HTTPException(status_code=400, detail="No saved Moodle calendar link; paste a link first")
+    return _run_manual_moodle_sync(ics_url, current_user['id'], db)
 
 
 @app.delete("/api/v2/sync/moodle/link")

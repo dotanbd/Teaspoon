@@ -226,7 +226,10 @@ export default function App() {
 
   // --- Moodle Sync Handler ---
   const handleMoodleSync = async () => {
-    if (!moodleUrl.includes('moodle') || !moodleUrl.includes('export_execute.php')) {
+    // No pasted link + a saved (masked) link: sync the stored link
+    // server-side; the token never comes back to the browser.
+    const useStoredLink = !moodleUrl.trim() && !!userProfile?.has_moodle_link;
+    if (!useStoredLink && (!moodleUrl.includes('moodle') || !moodleUrl.includes('export_execute.php'))) {
       setMoodleSyncResult({ success: false, message: 'נא להזין קישור תקין של ייצוא יומן ממודל.' });
       return;
     }
@@ -235,10 +238,10 @@ export default function App() {
     setMoodleSyncResult(null);
 
     try {
-      const res = await fetch(`${API_BASE_URL}/sync/moodle`, {
+      const res = await fetch(`${API_BASE_URL}/sync/moodle${useStoredLink ? '/stored' : ''}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-        body: JSON.stringify({ ics_url: moodleUrl.trim() })
+        ...(useStoredLink ? {} : { body: JSON.stringify({ ics_url: moodleUrl.trim() }) })
       });
 
       const data = await res.json().catch(() => ({}));
@@ -2397,10 +2400,10 @@ export default function App() {
               <button
                 onClick={handleMoodleSync}
                 // כאן מתבצעת הבדיקה האם לאפשר לחיצה על כפתור הסנכרון
-                disabled={isSyncingMoodle || !moodleUrl || !/^https:\/\/moodle26/.test(moodleUrl)}
+                disabled={isSyncingMoodle || (!moodleUrl && !userProfile?.has_moodle_link) || (!!moodleUrl && !/^https:\/\/moodle26/.test(moodleUrl))}
                 className="flex-1 flex items-center justify-center gap-2 bg-orange-600 hover:bg-orange-700 disabled:bg-orange-300 dark:disabled:bg-orange-900/50 disabled:cursor-not-allowed text-white px-4 py-2.5 rounded-lg font-bold transition-all shadow-sm"
               >
-                {isSyncingMoodle ? <><RefreshCw className="w-5 h-5 animate-spin" /> מסנכרן...</> : <><Download className="w-5 h-5" /> הפעל סנכרון כעת</>}
+                {isSyncingMoodle ? <><RefreshCw className="w-5 h-5 animate-spin" /> מסנכרן...</> : <><Download className="w-5 h-5" /> {!moodleUrl && userProfile?.has_moodle_link ? 'סנכרן מהקישור השמור' : 'הפעל סנכרון כעת'}</>}
               </button>
             </div>
           </div>
