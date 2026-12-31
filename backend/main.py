@@ -1312,8 +1312,12 @@ def sync_moodle_calendar_api(req: MoodleSyncRequest, db: Session = Depends(get_d
     if not req.ics_url.startswith("http") or "moodle" not in req.ics_url.lower():
         raise HTTPException(status_code=400, detail="Invalid Moodle Calendar URL")
 
-    # Save the link (encrypted) for the nightly background job
+    # Save the link (encrypted) for the nightly background job. This
+    # commits before the sync attempt, so a fetch failure (e.g. the
+    # Technion firewall timeout) must not make the UI think the link
+    # was not saved: report link_saved in the sync result/error.
     db_user = db.query(DBUser).filter(DBUser.id == current_user['id']).first()
+    link_saved = False
     if db_user:
         try:
             already_saved = decrypt_moodle_link(db_user.moodle_ics_url) == req.ics_url
@@ -1323,34 +1327,37 @@ def sync_moodle_calendar_api(req: MoodleSyncRequest, db: Session = Depends(get_d
             try:
                 db_user.moodle_ics_url = encrypt_moodle_link(req.ics_url)
             except RuntimeError as e:
-                raise HTTPException(status_code=500, detail=str(e))
+                raise HTTPException(status_code=500, detail={"message": str(e), "link_saved": False})
             db.commit()
+        link_saved = True
 
-    return _run_manual_moodle_sync(req.ics_url, current_user['id'], db)
+    return _run_manual_moodle_sync(req.ics_url, current_user['id'], db, link_saved=link_saved)
 
 
-def _run_manual_moodle_sync(ics_url: str, user_id: int, db: Session):
+def _run_manual_moodle_sync(ics_url: str, user_id: int, db: Session, link_saved: bool = False):
     """Shared manual-sync path (pasted link and stored link): same fetch,
     parse, and error mapping either way. The URL (authtoken) is never
-    returned to the client or logged."""
+    returned to the client or logged. Errors carry a structured detail
+    {message, link_saved} so the UI can show the saved-link state even
+    when the sync itself fails."""
     try:
         count = process_moodle_link(ics_url, user_id, db)
-        return {"status": "success", "synced_count": count}
+        return {"status": "success", "synced_count": count, "link_saved": link_saved}
     except MoodleFetchError as e:
         print(f"Manual Sync fetch error kind={e.kind}: {e.detail}")
         db.rollback()
         raise HTTPException(
             status_code=400 if e.kind == "invalid_url" else 502,
-            detail=f"Moodle fetch failed ({e.kind}): {e.detail}",
+            detail={"message": f"Moodle fetch failed ({e.kind}): {e.detail}", "link_saved": link_saved},
         )
     except MoodleParseError as e:
         print(f"Manual Sync parse error: {e}")
         db.rollback()
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail={"message": str(e), "link_saved": link_saved})
     except Exception as e:
         print(f"Manual Sync Error: {type(e).__name__}: {e}")
         db.rollback()
-        raise HTTPException(status_code=500, detail="Failed to parse Moodle calendar")
+        raise HTTPException(status_code=500, detail={"message": "Failed to parse Moodle calendar", "link_saved": link_saved})
 
 
 @app.post("/api/v2/sync/moodle/stored")
@@ -1369,7 +1376,7 @@ def sync_moodle_stored_link_api(db: Session = Depends(get_db), current_user: dic
         raise HTTPException(status_code=500, detail="Saved Moodle link could not be decrypted; paste the link again")
     if not ics_url:
         raise HTTPException(status_code=400, detail="No saved Moodle calendar link; paste a link first")
-    return _run_manual_moodle_sync(ics_url, current_user['id'], db)
+    return _run_manual_moodle_sync(ics_url, current_user['id'], db, link_saved=True)
 
 
 @app.delete("/api/v2/sync/moodle/link")

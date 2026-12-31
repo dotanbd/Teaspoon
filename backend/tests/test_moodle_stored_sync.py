@@ -100,7 +100,7 @@ def test_stored_link_decrypted_and_synced(monkeypatch):
     monkeypatch.setattr(main, "process_moodle_link", fake_process)
     user = FakeUser(main.encrypt_moodle_link(STORED_URL))
     result = call(FakeDB(user))
-    assert result == {"status": "success", "synced_count": 3}
+    assert result == {"status": "success", "synced_count": 3, "link_saved": True}
     assert seen == {"url": STORED_URL, "user_id": 7}
     # The token must never be echoed back to the client.
     assert "test-token" not in str(result)
@@ -115,6 +115,28 @@ def test_timeout_maps_to_502_like_pasted_link(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         call(db)
     assert exc.value.status_code == 502
-    assert "timeout" in exc.value.detail
-    assert "test-token" not in exc.value.detail
+    assert exc.value.detail["link_saved"] is True
+    assert "timeout" in exc.value.detail["message"]
+    assert "test-token" not in str(exc.value.detail)
     assert db.rolled_back
+
+
+def test_pasted_link_timeout_reports_link_saved(monkeypatch):
+    """Pasted link commits before sync; a 502 must carry link_saved=True
+    so the UI shows the saved state without a page reload."""
+    def fake_process(url, user_id, db):
+        raise main.MoodleFetchError("timeout", "Moodle did not respond in time (moodle26)")
+
+    monkeypatch.setattr(main, "process_moodle_link", fake_process)
+    user = FakeUser(None)
+    db = FakeDB(user)
+    req = main.MoodleSyncRequest(ics_url=STORED_URL)
+    with pytest.raises(HTTPException) as exc:
+        main.sync_moodle_calendar_api(req=req, db=db, current_user={"id": 7})
+    assert exc.value.status_code == 502
+    assert exc.value.detail["link_saved"] is True
+    assert "timeout" in exc.value.detail["message"]
+    assert "test-token" not in str(exc.value.detail)
+    # Link really was saved (encrypted) despite the failed sync.
+    assert user.moodle_ics_url and "test-token" not in user.moodle_ics_url
+    assert main.decrypt_moodle_link(user.moodle_ics_url) == STORED_URL
