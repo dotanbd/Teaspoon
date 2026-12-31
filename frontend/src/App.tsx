@@ -245,7 +245,28 @@ export default function App() {
       });
 
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || 'Sync failed');
+      if (!res.ok) {
+        // Structured detail {message, link_saved}: the pasted link is
+        // committed server-side before the sync attempt, so a fetch
+        // failure (e.g. firewall timeout) still leaves a saved link.
+        // Reflect that immediately instead of looking unsaved until a
+        // page reload refetches /users/me.
+        const detailObj = (data.detail && typeof data.detail === 'object') ? data.detail : null;
+        const message = detailObj?.message || (typeof data.detail === 'string' ? data.detail : 'Sync failed');
+        const linkSaved = detailObj?.link_saved === true || (!useStoredLink && res.status === 502);
+        if (linkSaved) {
+          setUserProfile(prev => prev ? { ...prev, has_moodle_link: true } : prev);
+        }
+        const detail = message !== 'Sync failed' ? ` (${message})` : '';
+        setMoodleSyncResult({
+          success: false,
+          message: linkSaved
+            ? `הקישור נשמר, אך הסנכרון נכשל. אפשר לנסות שוב מהקישור השמור.${detail}`
+            : `אירעה שגיאה בסינכרון. בדוק את הקישור ונסה שוב.${detail}`,
+        });
+        if (linkSaved) fetchAllData();
+        return;
+      }
 
       setMoodleSyncResult({ success: true, message: `הסנכרון הושלם! ${data.synced_count} מטלות עודכנו בהצלחה.` });
 
